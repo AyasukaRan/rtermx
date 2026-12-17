@@ -248,7 +248,13 @@ const fn default_dark_mode() -> bool {
 }
 
 fn default_font_family() -> String {
-    "Menlo".to_string()
+    if cfg!(target_os = "macos") {
+        "Menlo".to_string()
+    } else if cfg!(target_os = "windows") {
+        "Consolas".to_string()
+    } else {
+        "monospace".to_string()
+    }
 }
 
 const fn default_font_size() -> f32 {
@@ -272,13 +278,25 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn validate(&self) -> Result<(), CoreError> {
         self.default_terminal.validate()?;
+        if self.embedded_font_family.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "embedded font family cannot be empty".into(),
+            ));
+        }
         if !(8.0..=36.0).contains(&self.embedded_font_size) {
             return Err(CoreError::Validation(
                 "embedded font size must be between 8 and 36".into(),
             ));
         }
+        let mut seen_ids = std::collections::BTreeSet::new();
         for terminal in &self.custom_terminals {
             terminal.validate()?;
+            if !seen_ids.insert(terminal.id.as_str()) {
+                return Err(CoreError::Validation(format!(
+                    "duplicate custom terminal id '{}'",
+                    terminal.id
+                )));
+            }
         }
         Ok(())
     }
@@ -682,5 +700,20 @@ protocol = "local_terminal"
             TerminalTarget::Embedded
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_validation_rejects_duplicate_custom_terminals_and_blank_font() {
+        let mut settings = AppSettings {
+            embedded_font_family: "   ".into(),
+            ..AppSettings::default()
+        };
+        assert!(settings.validate().is_err());
+
+        settings.embedded_font_family = default_font_family();
+        let t1 = ExternalTerminalProfile::custom("dup-term", "One", "/usr/bin/a");
+        let t2 = ExternalTerminalProfile::custom("dup-term", "Two", "/usr/bin/b");
+        settings.custom_terminals = vec![t1, t2];
+        assert!(settings.validate().is_err());
     }
 }

@@ -7,5 +7,5 @@ mod theme;
 
 pub use app::{FocusedTarget, ProtocolFilter, RtermxApp};
 pub use form::{ConnectionDraft, CustomTerminalDraft};
-pub use session_tab::{FilePreview, TabKind, WorkspaceTab, format_bytes};
+pub use session_tab::{FilePreview, TabKind, WorkspaceTab, format_bytes, parent_path_for_protocol};
 pub use theme::ThemePalette;

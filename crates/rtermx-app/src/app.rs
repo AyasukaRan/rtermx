@@ -12,8 +12,8 @@ use gpui::{
 };
 use rtermx_core::{
     ConnectionConfig, ConnectionProfile, LocalTerminalConfig, ProfileStore, ProtocolError,
-    ProtocolKind, RemoteFs, SettingsStore, ShellSession, TerminalTarget, build_local_launch_spec,
-    parse_quick_uri,
+    ProtocolKind, RemoteFs, SettingsStore, ShellSession, TerminalSize, TerminalTarget,
+    build_local_launch_spec, parse_quick_uri,
 };
 use rtermx_desktop::{
     DesktopPluginDownloader, DetectedTerminal, SystemTerminalLauncher, TerminalLauncher,
@@ -54,10 +54,12 @@ pub enum FocusedTarget {
     TerminalViewport,
     TerminalCommand,
     ProfileName,
+    ProfileGroup,
     ProfileHost,
     ProfilePort,
     ProfileUsername,
     ProfileKeyPath,
+    ProfileJumpHost,
     ProfileRemotePath,
     ProfileSmbShare,
     ProfileSmbDomain,
@@ -73,6 +75,7 @@ pub enum FocusedTarget {
     CustomTermBaseArgs,
     CustomTermCwdArgs,
     CustomTermExecArgs,
+    PluginCatalogUrl,
     PluginLocalDir,
 }
 
@@ -94,6 +97,7 @@ pub struct RtermxApp {
     draft: ConnectionDraft,
     show_new_profile_modal: bool,
     custom_term_draft: CustomTerminalDraft,
+    plugin_catalog_url_input: String,
     plugin_local_dir_input: String,
     focus_handle: FocusHandle,
     focused_target: FocusedTarget,
@@ -153,6 +157,7 @@ impl RtermxApp {
             draft: ConnectionDraft::default(),
             show_new_profile_modal: false,
             custom_term_draft: CustomTerminalDraft::ghostty_example(),
+            plugin_catalog_url_input: String::new(),
             plugin_local_dir_input: String::new(),
             focus_handle,
             focused_target: FocusedTarget::None,
@@ -467,6 +472,7 @@ impl RtermxApp {
                         let tab = WorkspaceTab::open_remote_profile(id, profile, None);
                         self.tabs.push(tab);
                         self.active_tab = Some(self.tabs.len() - 1);
+                        self.reconcile_focus_for_active_tab();
                         self.status_message = format!("Opened {endpoint}");
                     }
                 }
@@ -481,6 +487,7 @@ impl RtermxApp {
                         let tab = WorkspaceTab::open_file_browser(id, title, badge, remote_fs);
                         self.tabs.push(tab);
                         self.active_tab = Some(self.tabs.len() - 1);
+                        self.reconcile_focus_for_active_tab();
                         self.status_message = format!("Connected to {endpoint} via plugin");
                     }
                     Err(ProtocolError::PluginRequired { plugin_id, .. }) => {
@@ -489,6 +496,7 @@ impl RtermxApp {
                             WorkspaceTab::open_remote_profile(id, profile, Some(plugin_id.clone()));
                         self.tabs.push(tab);
                         self.active_tab = Some(self.tabs.len() - 1);
+                        self.reconcile_focus_for_active_tab();
                         self.status_message = format!(
                             "Opened {endpoint} — install plugin '{plugin_id}' on demand to browse"
                         );
@@ -500,6 +508,7 @@ impl RtermxApp {
                         }
                         self.tabs.push(tab);
                         self.active_tab = Some(self.tabs.len() - 1);
+                        self.reconcile_focus_for_active_tab();
                         self.status_message = format!("Plugin connection failed: {err}");
                     }
                 }
@@ -569,6 +578,7 @@ impl RtermxApp {
         let root = fs.root_path();
         self.tabs.push(WorkspaceTab::open_local_files(id, fs));
         self.active_tab = Some(self.tabs.len() - 1);
+        self.reconcile_focus_for_active_tab();
         self.status_message = format!("Browsing local directory {root}");
     }
 
@@ -579,6 +589,7 @@ impl RtermxApp {
             .position(|t| matches!(t.kind, TabKind::TerminalsManager))
         {
             self.active_tab = Some(idx);
+            self.reconcile_focus_for_active_tab();
             self.refresh_detected_terminals();
             return;
         }
@@ -586,6 +597,7 @@ impl RtermxApp {
         let id = self.alloc_tab_id();
         self.tabs.push(WorkspaceTab::open_terminals_manager(id));
         self.active_tab = Some(self.tabs.len() - 1);
+        self.reconcile_focus_for_active_tab();
         self.status_message =
             "Managing custom external terminals (Ghostty, WezTerm, Alacritty, Custom)".to_string();
     }
@@ -597,6 +609,7 @@ impl RtermxApp {
             .position(|t| matches!(t.kind, TabKind::PluginsManager))
         {
             self.active_tab = Some(idx);
+            self.reconcile_focus_for_active_tab();
             self.rescan_plugins();
             return;
         }
@@ -604,6 +617,7 @@ impl RtermxApp {
         let id = self.alloc_tab_id();
         self.tabs.push(WorkspaceTab::open_plugins_manager(id));
         self.active_tab = Some(self.tabs.len() - 1);
+        self.reconcile_focus_for_active_tab();
         self.status_message = "Managing on-demand protocol plugins (SFTP, SMB, S3)".to_string();
     }
 
@@ -620,7 +634,37 @@ impl RtermxApp {
         }
     }
 
-    pub fn install_catalog_plugin(&mut self, plugin_id: &str) {
+    pub fn refresh_plugin_catalog_from_url(&mut self, url: impl Into<String>) -> bool {
+        let url = url.into();
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            self.status_message =
+                "Enter a plugin catalog URL (https://.../catalog.toml or file:///.../catalog.json)"
+                    .to_string();
+            return false;
+        }
+        let result = match self.plugin_manager.lock() {
+            Ok(mut mgr) => mgr.refresh_catalog_from_url(trimmed, self.downloader.as_ref()),
+            Err(_) => {
+                self.status_message = "Plugin manager lock poisoned".to_string();
+                return false;
+            }
+        };
+        match result {
+            Ok(count) => {
+                self.plugin_catalog_url_input.clear();
+                self.status_message =
+                    format!("Loaded plugin catalog ({count} entries) from {trimmed}");
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("Catalog load failed: {err}");
+                false
+            }
+        }
+    }
+
+    pub fn install_catalog_plugin(&mut self, plugin_id: &str) -> bool {
         let target = current_target_triple();
         let result = {
             match self.plugin_manager.lock() {
@@ -629,7 +673,7 @@ impl RtermxApp {
                 }
                 Err(_) => {
                     self.status_message = "Plugin manager lock poisoned".to_string();
-                    return;
+                    return false;
                 }
             }
         };
@@ -639,9 +683,70 @@ impl RtermxApp {
                     "Installed & enabled plugin '{}' v{} (SHA-256 verified)",
                     installed.manifest.id, installed.manifest.version
                 );
+                true
             }
             Err(err) => {
                 self.status_message = format!("Plugin install failed: {err}");
+                false
+            }
+        }
+    }
+
+    /// Retries connecting an active `RemoteProfile` tab (SFTP/SMB/S3) and upgrades it IN PLACE
+    /// to a live `FileBrowser` tab on success instead of spawning a duplicate tab.
+    pub fn retry_active_remote_profile(&mut self) -> bool {
+        let Some(idx) = self.active_tab else {
+            return false;
+        };
+        let Some((tab_id, profile)) = self.tabs.get(idx).and_then(|tab| match &tab.kind {
+            TabKind::RemoteProfile { profile, .. } => Some((tab.id, profile.clone())),
+            _ => None,
+        }) else {
+            return false;
+        };
+
+        if !profile.kind().supports_filesystem() {
+            self.open_profile(profile);
+            return true;
+        }
+
+        match self.registry.open_remote_fs(&profile) {
+            Ok(remote_fs) => {
+                let badge = format!("{} PLUGIN", profile.kind().short_label());
+                let title = profile.name.clone();
+                let endpoint = profile.endpoint_summary();
+                self.tabs[idx] = WorkspaceTab::open_file_browser(tab_id, title, badge, remote_fs);
+                self.reconcile_focus_for_active_tab();
+                self.status_message = format!("Connected to {endpoint} via plugin");
+                true
+            }
+            Err(ProtocolError::PluginRequired { plugin_id, .. }) => {
+                if let TabKind::RemoteProfile {
+                    plugin_required_id,
+                    last_error,
+                    ..
+                } = &mut self.tabs[idx].kind
+                {
+                    *plugin_required_id = Some(plugin_id.clone());
+                    *last_error = None;
+                }
+                self.status_message = format!(
+                    "Plugin '{plugin_id}' is still required — install and enable it in Plugins"
+                );
+                false
+            }
+            Err(err) => {
+                if let TabKind::RemoteProfile {
+                    plugin_required_id,
+                    last_error,
+                    ..
+                } = &mut self.tabs[idx].kind
+                {
+                    *plugin_required_id = None;
+                    *last_error = Some(err.to_string());
+                }
+                self.status_message = format!("Plugin connection failed: {err}");
+                false
             }
         }
     }
@@ -706,12 +811,33 @@ impl RtermxApp {
         } else {
             Some(idx.min(self.tabs.len() - 1))
         };
+        self.reconcile_focus_for_active_tab();
         self.status_message = format!("Closed '{}'", removed.title);
     }
 
     pub fn select_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             self.active_tab = Some(idx);
+            self.reconcile_focus_for_active_tab();
+        }
+    }
+
+    fn reconcile_focus_for_active_tab(&mut self) {
+        if self.show_new_profile_modal {
+            return;
+        }
+        match self.active_tab().map(|t| &t.kind) {
+            Some(TabKind::LocalTerminal { .. }) => {
+                self.focused_target = FocusedTarget::TerminalViewport;
+            }
+            _ => {
+                if matches!(
+                    self.focused_target,
+                    FocusedTarget::TerminalViewport | FocusedTarget::TerminalCommand
+                ) {
+                    self.focused_target = FocusedTarget::None;
+                }
+            }
         }
     }
 
@@ -771,6 +897,95 @@ impl RtermxApp {
             .map(|t| t.profile.id.clone())
     }
 
+    fn external_terminal_id_for_profile(&self, profile: &ConnectionProfile) -> Option<String> {
+        if let Some(id) = profile.terminal_target().and_then(|t| t.external_id()) {
+            return Some(id.to_string());
+        }
+        self.preferred_external_terminal_id()
+    }
+
+    fn cycle_form_focus(&mut self, reverse: bool) -> bool {
+        let modal_fields: &[FocusedTarget] = if self.show_new_profile_modal {
+            match self.draft.protocol {
+                ProtocolKind::LocalTerminal => &[
+                    FocusedTarget::ProfileName,
+                    FocusedTarget::ProfileGroup,
+                    FocusedTarget::ProfileLocalShell,
+                    FocusedTarget::ProfileLocalCwd,
+                ],
+                ProtocolKind::Ssh => &[
+                    FocusedTarget::ProfileName,
+                    FocusedTarget::ProfileGroup,
+                    FocusedTarget::ProfileHost,
+                    FocusedTarget::ProfilePort,
+                    FocusedTarget::ProfileUsername,
+                    FocusedTarget::ProfileKeyPath,
+                    FocusedTarget::ProfileJumpHost,
+                ],
+                ProtocolKind::Sftp => &[
+                    FocusedTarget::ProfileName,
+                    FocusedTarget::ProfileGroup,
+                    FocusedTarget::ProfileHost,
+                    FocusedTarget::ProfilePort,
+                    FocusedTarget::ProfileUsername,
+                    FocusedTarget::ProfileRemotePath,
+                    FocusedTarget::ProfileKeyPath,
+                ],
+                ProtocolKind::Smb => &[
+                    FocusedTarget::ProfileName,
+                    FocusedTarget::ProfileGroup,
+                    FocusedTarget::ProfileHost,
+                    FocusedTarget::ProfilePort,
+                    FocusedTarget::ProfileUsername,
+                    FocusedTarget::ProfileSmbShare,
+                    FocusedTarget::ProfileSmbDomain,
+                    FocusedTarget::ProfileRemotePath,
+                ],
+                ProtocolKind::S3 => &[
+                    FocusedTarget::ProfileName,
+                    FocusedTarget::ProfileGroup,
+                    FocusedTarget::ProfileS3Bucket,
+                    FocusedTarget::ProfileS3Region,
+                    FocusedTarget::ProfileS3Endpoint,
+                    FocusedTarget::ProfileS3Prefix,
+                ],
+            }
+        } else if matches!(
+            self.focused_target,
+            FocusedTarget::CustomTermName
+                | FocusedTarget::CustomTermId
+                | FocusedTarget::CustomTermProgram
+                | FocusedTarget::CustomTermBaseArgs
+                | FocusedTarget::CustomTermCwdArgs
+                | FocusedTarget::CustomTermExecArgs
+        ) {
+            &[
+                FocusedTarget::CustomTermName,
+                FocusedTarget::CustomTermId,
+                FocusedTarget::CustomTermProgram,
+                FocusedTarget::CustomTermBaseArgs,
+                FocusedTarget::CustomTermCwdArgs,
+                FocusedTarget::CustomTermExecArgs,
+            ]
+        } else {
+            return false;
+        };
+
+        let len = modal_fields.len();
+        let next_idx = match modal_fields.iter().position(|t| *t == self.focused_target) {
+            Some(pos) => {
+                if reverse {
+                    (pos + len - 1) % len
+                } else {
+                    (pos + 1) % len
+                }
+            }
+            None => 0,
+        };
+        self.focused_target = modal_fields[next_idx];
+        true
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -786,10 +1001,11 @@ impl RtermxApp {
                 cx.notify();
                 return;
             }
-            if self.focused_target == FocusedTarget::TerminalViewport {
-                if let Some(tab) = self.active_tab() {
-                    let _ = tab.write_terminal_bytes(&[0x1b]);
-                }
+            if self.focused_target == FocusedTarget::TerminalViewport
+                && let Some(tab) = self.active_tab()
+                && matches!(tab.kind, TabKind::LocalTerminal { .. })
+            {
+                let _ = tab.write_terminal_bytes(&[0x1b]);
                 return;
             }
             self.focused_target = FocusedTarget::None;
@@ -798,7 +1014,13 @@ impl RtermxApp {
         }
 
         // Direct interactive keyboard forwarding into the live embedded PTY viewport.
-        if self.focused_target == FocusedTarget::TerminalViewport && !self.show_new_profile_modal {
+        if self.focused_target == FocusedTarget::TerminalViewport
+            && !self.show_new_profile_modal
+            && matches!(
+                self.active_tab().map(|t| &t.kind),
+                Some(TabKind::LocalTerminal { .. })
+            )
+        {
             let is_paste =
                 (mods.platform || (mods.control && mods.shift)) && key.eq_ignore_ascii_case("v");
             if is_paste {
@@ -820,6 +1042,16 @@ impl RtermxApp {
             return;
         }
 
+        if key == "tab"
+            && !mods.control
+            && !mods.platform
+            && !mods.alt
+            && self.cycle_form_focus(mods.shift)
+        {
+            cx.notify();
+            return;
+        }
+
         if self.focused_target == FocusedTarget::None {
             return;
         }
@@ -829,6 +1061,12 @@ impl RtermxApp {
             match self.focused_target {
                 FocusedTarget::QuickUri => self.open_quick_uri(),
                 FocusedTarget::TerminalCommand => self.send_active_terminal_command(None),
+                FocusedTarget::PluginCatalogUrl => {
+                    let url = self.plugin_catalog_url_input.trim().to_string();
+                    if !url.is_empty() {
+                        self.refresh_plugin_catalog_from_url(url);
+                    }
+                }
                 FocusedTarget::PluginLocalDir => {
                     let path = self.plugin_local_dir_input.trim().to_string();
                     if !path.is_empty() {
@@ -836,10 +1074,12 @@ impl RtermxApp {
                     }
                 }
                 FocusedTarget::ProfileName
+                | FocusedTarget::ProfileGroup
                 | FocusedTarget::ProfileHost
                 | FocusedTarget::ProfilePort
                 | FocusedTarget::ProfileUsername
                 | FocusedTarget::ProfileKeyPath
+                | FocusedTarget::ProfileJumpHost
                 | FocusedTarget::ProfileRemotePath
                 | FocusedTarget::ProfileSmbShare
                 | FocusedTarget::ProfileSmbDomain
@@ -898,18 +1138,25 @@ impl RtermxApp {
             return;
         }
 
-        if !mods.control && !mods.platform && !mods.alt {
+        // Accept printable `key_char` even when `mods.alt` is held so macOS Option-composed
+        // characters (e.g. `@`, `[`, `]`, `~` on European layouts) work in all input fields.
+        if !mods.control && !mods.platform {
             if let Some(ch) = &event.keystroke.key_char {
+                let mut pushed = false;
                 for c in ch.chars() {
                     if !c.is_control() {
                         buf.push(c);
+                        pushed = true;
                     }
                 }
-                cx.notify();
-            } else if key == "space" {
+                if pushed {
+                    cx.notify();
+                }
+            } else if !mods.alt && key == "space" {
                 buf.push(' ');
                 cx.notify();
-            } else if key.len() == 1
+            } else if !mods.alt
+                && key.len() == 1
                 && let Some(ch) = key.chars().next()
                 && !ch.is_control()
             {
@@ -938,10 +1185,12 @@ impl RtermxApp {
                 }
             }
             FocusedTarget::ProfileName => Some(&mut self.draft.name),
+            FocusedTarget::ProfileGroup => Some(&mut self.draft.group),
             FocusedTarget::ProfileHost => Some(&mut self.draft.host),
             FocusedTarget::ProfilePort => Some(&mut self.draft.port),
             FocusedTarget::ProfileUsername => Some(&mut self.draft.username),
             FocusedTarget::ProfileKeyPath => Some(&mut self.draft.key_path),
+            FocusedTarget::ProfileJumpHost => Some(&mut self.draft.jump_host),
             FocusedTarget::ProfileRemotePath => Some(&mut self.draft.remote_path),
             FocusedTarget::ProfileSmbShare => Some(&mut self.draft.smb_share),
             FocusedTarget::ProfileSmbDomain => Some(&mut self.draft.smb_domain),
@@ -957,17 +1206,47 @@ impl RtermxApp {
             FocusedTarget::CustomTermBaseArgs => Some(&mut self.custom_term_draft.base_args),
             FocusedTarget::CustomTermCwdArgs => Some(&mut self.custom_term_draft.working_dir_args),
             FocusedTarget::CustomTermExecArgs => Some(&mut self.custom_term_draft.exec_args),
+            FocusedTarget::PluginCatalogUrl => Some(&mut self.plugin_catalog_url_input),
             FocusedTarget::PluginLocalDir => Some(&mut self.plugin_local_dir_input),
             FocusedTarget::None | FocusedTarget::TerminalViewport => None,
         }
     }
 
-    fn render_input_box(
+    /// Renders a single-line text input sized for a horizontal `flex_row()` container.
+    fn render_row_input_box(
         &self,
         id: &'static str,
         target: FocusedTarget,
         value: &str,
         placeholder: &str,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_input_box_inner(id, target, value, placeholder, true, palette, cx)
+    }
+
+    /// Renders a single-line text input sized for a vertical `flex_col()` container (`w_full()`,
+    /// without `.flex_1()` so it never stretches vertically or collapses to zero height).
+    fn render_col_input_box(
+        &self,
+        id: &'static str,
+        target: FocusedTarget,
+        value: &str,
+        placeholder: &str,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_input_box_inner(id, target, value, placeholder, false, palette, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_input_box_inner(
+        &self,
+        id: &'static str,
+        target: FocusedTarget,
+        value: &str,
+        placeholder: &str,
+        in_row: bool,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -989,10 +1268,14 @@ impl RtermxApp {
             palette.text_primary
         };
 
-        div()
-            .id(id)
-            .flex_1()
-            .min_w(px(80.0))
+        let base = div().id(id).debug_selector(move || id.to_string());
+        let sized = if in_row {
+            base.flex_1().min_w(px(80.0))
+        } else {
+            base.w_full().flex_shrink_0()
+        };
+
+        sized
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(6.0))
@@ -1003,6 +1286,8 @@ impl RtermxApp {
             } else {
                 palette.border
             })
+            .overflow_x_hidden()
+            .whitespace_nowrap()
             .text_sm()
             .text_color(text_color)
             .cursor_text()
@@ -1051,7 +1336,7 @@ impl RtermxApp {
                     .child("rtermx"),
             )
             .child(badge("GPUI", palette.accent_soft, palette.accent))
-            .child(self.render_input_box(
+            .child(self.render_row_input_box(
                 "quick-uri-input",
                 FocusedTarget::QuickUri,
                 &self.quick_uri,
@@ -1064,8 +1349,9 @@ impl RtermxApp {
                 "Connect",
                 true,
                 palette,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.open_quick_uri();
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }),
             ))
@@ -1074,7 +1360,7 @@ impl RtermxApp {
                 "Local Shell",
                 false,
                 palette,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     let title = format!("Local Shell #{}", this.next_tab_id);
                     let profile = ConnectionProfile::new(
                         "quick-local",
@@ -1082,6 +1368,7 @@ impl RtermxApp {
                         ConnectionConfig::LocalTerminal(LocalTerminalConfig::default()),
                     );
                     this.open_profile(profile);
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }),
             ))
@@ -1180,7 +1467,9 @@ impl RtermxApp {
 
         let mut list = div()
             .id("sidebar-profile-list")
+            .debug_selector(|| "sidebar-profile-list".to_string())
             .flex_1()
+            .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -1198,7 +1487,12 @@ impl RtermxApp {
                 let (badge_bg, badge_fg) = palette.protocol_badge(profile.kind());
                 let open_profile = profile.clone();
                 let ext_profile = profile.clone();
-                let ext_id = ext_term_id.clone();
+                let profile_ext_id = self.external_terminal_id_for_profile(&profile);
+                let profile_ext_name = profile_ext_id
+                    .as_deref()
+                    .and_then(|id| self.settings.settings().find_terminal(id))
+                    .map(|t| t.name)
+                    .unwrap_or_else(|| ext_term_name.clone());
                 let delete_id = profile.id.clone();
                 let supports_external = matches!(
                     profile.kind(),
@@ -1216,16 +1510,17 @@ impl RtermxApp {
                             "Open",
                             false,
                             palette,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, _, window, cx| {
                                 this.open_profile(open_profile.clone());
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }),
                         ));
 
-                if supports_external && let Some(term_id) = ext_id {
+                if supports_external && let Some(term_id) = profile_ext_id {
                     actions = actions.child(action_button(
                         SharedString::from(format!("ext-{}", profile.id)),
-                        ext_term_name.clone(),
+                        profile_ext_name,
                         false,
                         palette,
                         cx.listener(move |this, _, _, cx| {
@@ -1317,7 +1612,7 @@ impl RtermxApp {
                         palette.text_secondary,
                     )),
             )
-            .child(self.render_input_box(
+            .child(self.render_col_input_box(
                 "sidebar-search-input",
                 FocusedTarget::SidebarSearch,
                 &self.search_query,
@@ -1377,8 +1672,9 @@ impl RtermxApp {
                             div()
                                 .id(SharedString::from(format!("tab-select-{}", tab.id)))
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_tab(idx);
+                                    window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 }))
                                 .child(tab.title.clone()),
@@ -1584,6 +1880,7 @@ impl RtermxApp {
         div()
             .id("welcome-scroll")
             .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll()
             .p(px(24.0))
             .flex()
@@ -1760,7 +2057,9 @@ impl RtermxApp {
 
         let mut viewport = div()
             .id("terminal-viewport")
+            .debug_selector(|| "terminal-viewport".to_string())
             .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll()
             .p(px(12.0))
             .rounded(px(6.0))
@@ -1786,17 +2085,40 @@ impl RtermxApp {
                 }),
             );
 
-        for line in &snap.lines[..visible_end] {
-            let text = if line.is_empty() {
-                " ".to_string()
+        for (row_idx, line) in snap.lines[..visible_end].iter().enumerate() {
+            if is_term_focused && snap.alive && row_idx == snap.cursor_row as usize {
+                let chars: Vec<char> = line.chars().collect();
+                let col = snap.cursor_col as usize;
+                let before: String = chars.iter().take(col).collect();
+                let cursor_ch = chars.get(col).copied().unwrap_or(' ').to_string();
+                let after: String = chars.iter().skip(col.saturating_add(1)).collect();
+                let mut row_div = div().flex().flex_row().whitespace_nowrap();
+                if !before.is_empty() {
+                    row_div = row_div.child(before);
+                }
+                row_div = row_div.child(
+                    div()
+                        .bg(palette.accent)
+                        .text_color(palette.text_on_accent)
+                        .child(cursor_ch),
+                );
+                if !after.is_empty() {
+                    row_div = row_div.child(after);
+                }
+                viewport = viewport.child(row_div);
             } else {
-                line.clone()
-            };
-            viewport = viewport.child(div().child(text));
+                let text = if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.clone()
+                };
+                viewport = viewport.child(div().whitespace_nowrap().child(text));
+            }
         }
 
         div()
             .flex_1()
+            .min_h(px(0.0))
             .flex()
             .flex_col()
             .p(px(10.0))
@@ -1816,7 +2138,7 @@ impl RtermxApp {
                             .text_color(palette.accent)
                             .child("$"),
                     )
-                    .child(self.render_input_box(
+                    .child(self.render_row_input_box(
                         "term-command-input",
                         FocusedTarget::TerminalCommand,
                         command_input,
@@ -1856,12 +2178,13 @@ impl RtermxApp {
             return div().into_any_element();
         };
 
-        let up_path = LocalFs::parent_path(current_path);
+        let up_path = tab.parent_path();
         let refresh_path = current_path.clone();
 
         let mut list = div()
             .id("file-browser-list")
             .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll()
             .p(px(8.0))
             .rounded(px(6.0))
@@ -1909,12 +2232,22 @@ impl RtermxApp {
                             if let Some(tab) = this.active_tab_mut() {
                                 if entry_clone.kind.is_container() {
                                     let p = entry_clone.path.clone();
-                                    tab.navigate_dir(p.clone());
-                                    this.status_message = format!("Listed {p}");
+                                    match tab.navigate_dir(p.clone()) {
+                                        Ok(()) => this.status_message = format!("Listed {p}"),
+                                        Err(err) => {
+                                            this.status_message = format!("List failed: {err}")
+                                        }
+                                    }
                                 } else {
-                                    tab.preview_file(&entry_clone);
-                                    this.status_message =
-                                        format!("Previewing {}", entry_clone.name);
+                                    match tab.preview_file(&entry_clone) {
+                                        Ok(()) => {
+                                            this.status_message =
+                                                format!("Previewing {}", entry_clone.name)
+                                        }
+                                        Err(err) => {
+                                            this.status_message = format!("Preview failed: {err}")
+                                        }
+                                    }
                                 }
                             }
                             cx.notify();
@@ -1942,6 +2275,7 @@ impl RtermxApp {
 
         let mut container = div()
             .flex_1()
+            .min_h(px(0.0))
             .flex()
             .flex_col()
             .p(px(12.0))
@@ -1973,8 +2307,10 @@ impl RtermxApp {
                             if let Some(parent) = &up_path
                                 && let Some(tab) = this.active_tab_mut()
                             {
-                                tab.navigate_dir(parent.clone());
-                                this.status_message = format!("Listed {parent}");
+                                match tab.navigate_dir(parent.clone()) {
+                                    Ok(()) => this.status_message = format!("Listed {parent}"),
+                                    Err(err) => this.status_message = format!("List failed: {err}"),
+                                }
                             }
                             cx.notify();
                         }),
@@ -1986,8 +2322,14 @@ impl RtermxApp {
                         palette,
                         cx.listener(move |this, _, _, cx| {
                             if let Some(tab) = this.active_tab_mut() {
-                                tab.navigate_dir(refresh_path.clone());
-                                this.status_message = format!("Refreshed {refresh_path}");
+                                match tab.navigate_dir(refresh_path.clone()) {
+                                    Ok(()) => {
+                                        this.status_message = format!("Refreshed {refresh_path}")
+                                    }
+                                    Err(err) => {
+                                        this.status_message = format!("Refresh failed: {err}")
+                                    }
+                                }
                             }
                             cx.notify();
                         }),
@@ -2064,9 +2406,8 @@ impl RtermxApp {
         };
 
         let (p_bg, p_fg) = palette.protocol_badge(profile.kind());
-        let ext_id = self.preferred_external_terminal_id();
+        let ext_id = self.external_terminal_id_for_profile(profile);
         let profile_for_ext = profile.clone();
-        let profile_for_retry = profile.clone();
 
         let mut header = div()
             .flex()
@@ -2118,6 +2459,7 @@ impl RtermxApp {
         let mut body = div()
             .id("remote-profile-scroll")
             .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll()
             .p(px(20.0))
             .flex()
@@ -2201,7 +2543,9 @@ impl RtermxApp {
                                 true,
                                 palette,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.install_catalog_plugin(&pid);
+                                    if this.install_catalog_plugin(&pid) {
+                                        this.retry_active_remote_profile();
+                                    }
                                     cx.notify();
                                 }),
                             ))
@@ -2220,8 +2564,8 @@ impl RtermxApp {
                                 "Retry Connect",
                                 false,
                                 palette,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_profile(profile_for_retry.clone());
+                                cx.listener(|this, _, _, cx| {
+                                    this.retry_active_remote_profile();
                                     cx.notify();
                                 }),
                             )),
@@ -2443,7 +2787,7 @@ impl RtermxApp {
                     .flex()
                     .flex_row()
                     .gap(px(8.0))
-                    .child(self.render_input_box(
+                    .child(self.render_row_input_box(
                         "custom-term-name",
                         FocusedTarget::CustomTermName,
                         &self.custom_term_draft.name,
@@ -2451,7 +2795,7 @@ impl RtermxApp {
                         palette,
                         cx,
                     ))
-                    .child(self.render_input_box(
+                    .child(self.render_row_input_box(
                         "custom-term-id",
                         FocusedTarget::CustomTermId,
                         &self.custom_term_draft.id,
@@ -2460,7 +2804,7 @@ impl RtermxApp {
                         cx,
                     )),
             )
-            .child(self.render_input_box(
+            .child(self.render_col_input_box(
                 "custom-term-program",
                 FocusedTarget::CustomTermProgram,
                 &self.custom_term_draft.program,
@@ -2473,7 +2817,7 @@ impl RtermxApp {
                     .flex()
                     .flex_row()
                     .gap(px(8.0))
-                    .child(self.render_input_box(
+                    .child(self.render_row_input_box(
                         "custom-term-base-args",
                         FocusedTarget::CustomTermBaseArgs,
                         &self.custom_term_draft.base_args,
@@ -2481,7 +2825,7 @@ impl RtermxApp {
                         palette,
                         cx,
                     ))
-                    .child(self.render_input_box(
+                    .child(self.render_row_input_box(
                         "custom-term-cwd-args",
                         FocusedTarget::CustomTermCwdArgs,
                         &self.custom_term_draft.working_dir_args,
@@ -2489,7 +2833,7 @@ impl RtermxApp {
                         palette,
                         cx,
                     ))
-                    .child(self.render_input_box(
+                    .child(self.render_row_input_box(
                         "custom-term-exec-args",
                         FocusedTarget::CustomTermExecArgs,
                         &self.custom_term_draft.exec_args,
@@ -2519,6 +2863,7 @@ impl RtermxApp {
         div()
             .id("terminals-manager-scroll")
             .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll()
             .p(px(20.0))
             .flex()
@@ -2574,6 +2919,7 @@ impl RtermxApp {
                 PluginInstallStatus::NotInstalled => (palette.warning_soft, palette.warning),
                 PluginInstallStatus::ChecksumMismatch { .. }
                 | PluginInstallStatus::IncompatibleApi { .. }
+                | PluginInstallStatus::UnsafePath(_)
                 | PluginInstallStatus::MissingEntrypoint => (palette.danger_soft, palette.danger),
             };
 
@@ -2624,7 +2970,7 @@ impl RtermxApp {
                             }),
                         ));
                 }
-                _ => {
+                PluginInstallStatus::InstalledDisabled => {
                     actions = actions
                         .child(action_button(
                             SharedString::from(format!("plugin-enable-{}", rec.id)),
@@ -2646,6 +2992,33 @@ impl RtermxApp {
                                 cx.notify();
                             }),
                         ));
+                }
+                PluginInstallStatus::ChecksumMismatch { .. }
+                | PluginInstallStatus::IncompatibleApi { .. }
+                | PluginInstallStatus::UnsafePath(_)
+                | PluginInstallStatus::MissingEntrypoint => {
+                    if rec.from_catalog {
+                        actions = actions.child(action_button(
+                            SharedString::from(format!("plugin-reinstall-{}", rec.id)),
+                            "Reinstall",
+                            true,
+                            palette,
+                            cx.listener(move |this, _, _, cx| {
+                                this.install_catalog_plugin(&pid_install);
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                    actions = actions.child(action_button(
+                        SharedString::from(format!("plugin-uninstall-{}", rec.id)),
+                        "Uninstall",
+                        false,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.uninstall_plugin(&pid_remove);
+                            cx.notify();
+                        }),
+                    ));
                 }
             }
 
@@ -2695,6 +3068,7 @@ impl RtermxApp {
         div()
             .id("plugins-manager-scroll")
             .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll()
             .p(px(20.0))
             .flex()
@@ -2748,6 +3122,49 @@ impl RtermxApp {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
+                            .child("Load On-Demand Plugin Catalog URL (TOML / JSON)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(self.render_row_input_box(
+                                "plugin-catalog-url-input",
+                                FocusedTarget::PluginCatalogUrl,
+                                &self.plugin_catalog_url_input,
+                                "https://.../catalog.toml or file:///path/to/catalog.json",
+                                palette,
+                                cx,
+                            ))
+                            .child(action_button(
+                                "plugin-load-catalog",
+                                "Load Catalog",
+                                true,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    let url = this.plugin_catalog_url_input.trim().to_string();
+                                    this.refresh_plugin_catalog_from_url(url);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(6.0))
+                    .bg(palette.bg_surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
                             .child("Install Local Plugin Directory (plugin.toml + binary)"),
                     )
                     .child(
@@ -2755,7 +3172,7 @@ impl RtermxApp {
                             .flex()
                             .flex_row()
                             .gap(px(8.0))
-                            .child(self.render_input_box(
+                            .child(self.render_row_input_box(
                                 "plugin-local-dir-input",
                                 FocusedTarget::PluginLocalDir,
                                 &self.plugin_local_dir_input,
@@ -2801,23 +3218,33 @@ impl RtermxApp {
             ));
         }
 
-        let mut fields = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(self.render_input_box(
-                "modal-profile-name",
-                FocusedTarget::ProfileName,
-                &self.draft.name,
-                "Profile Name (optional, e.g. Prod Bastion)",
-                palette,
-                cx,
-            ));
+        let mut fields = div().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(self.render_row_input_box(
+                    "modal-profile-name",
+                    FocusedTarget::ProfileName,
+                    &self.draft.name,
+                    "Profile Name (optional, e.g. Prod Bastion)",
+                    palette,
+                    cx,
+                ))
+                .child(self.render_row_input_box(
+                    "modal-profile-group",
+                    FocusedTarget::ProfileGroup,
+                    &self.draft.group,
+                    "Group (optional)",
+                    palette,
+                    cx,
+                )),
+        );
 
         match self.draft.protocol {
             ProtocolKind::LocalTerminal => {
                 fields = fields
-                    .child(self.render_input_box(
+                    .child(self.render_col_input_box(
                         "modal-local-shell",
                         FocusedTarget::ProfileLocalShell,
                         &self.draft.local_shell,
@@ -2825,7 +3252,7 @@ impl RtermxApp {
                         palette,
                         cx,
                     ))
-                    .child(self.render_input_box(
+                    .child(self.render_col_input_box(
                         "modal-local-cwd",
                         FocusedTarget::ProfileLocalCwd,
                         &self.draft.local_working_dir,
@@ -2838,11 +3265,19 @@ impl RtermxApp {
             ProtocolKind::Ssh => {
                 fields = fields
                     .child(self.render_host_port_user(palette, cx))
-                    .child(self.render_input_box(
+                    .child(self.render_col_input_box(
                         "modal-key-path",
                         FocusedTarget::ProfileKeyPath,
                         &self.draft.key_path,
                         "Private Key Path (blank = SSH Agent)",
+                        palette,
+                        cx,
+                    ))
+                    .child(self.render_col_input_box(
+                        "modal-jump-host",
+                        FocusedTarget::ProfileJumpHost,
+                        &self.draft.jump_host,
+                        "Jump Host / Bastion (optional, e.g. user@bastion)",
                         palette,
                         cx,
                     ))
@@ -2851,7 +3286,7 @@ impl RtermxApp {
             ProtocolKind::Sftp => {
                 fields = fields
                     .child(self.render_host_port_user(palette, cx))
-                    .child(self.render_input_box(
+                    .child(self.render_col_input_box(
                         "modal-remote-path",
                         FocusedTarget::ProfileRemotePath,
                         &self.draft.remote_path,
@@ -2859,7 +3294,7 @@ impl RtermxApp {
                         palette,
                         cx,
                     ))
-                    .child(self.render_input_box(
+                    .child(self.render_col_input_box(
                         "modal-sftp-key",
                         FocusedTarget::ProfileKeyPath,
                         &self.draft.key_path,
@@ -2876,7 +3311,7 @@ impl RtermxApp {
                             .flex()
                             .flex_row()
                             .gap(px(8.0))
-                            .child(self.render_input_box(
+                            .child(self.render_row_input_box(
                                 "modal-smb-share",
                                 FocusedTarget::ProfileSmbShare,
                                 &self.draft.smb_share,
@@ -2884,7 +3319,7 @@ impl RtermxApp {
                                 palette,
                                 cx,
                             ))
-                            .child(self.render_input_box(
+                            .child(self.render_row_input_box(
                                 "modal-smb-domain",
                                 FocusedTarget::ProfileSmbDomain,
                                 &self.draft.smb_domain,
@@ -2893,7 +3328,7 @@ impl RtermxApp {
                                 cx,
                             )),
                     )
-                    .child(self.render_input_box(
+                    .child(self.render_col_input_box(
                         "modal-smb-path",
                         FocusedTarget::ProfileRemotePath,
                         &self.draft.remote_path,
@@ -2909,7 +3344,7 @@ impl RtermxApp {
                             .flex()
                             .flex_row()
                             .gap(px(8.0))
-                            .child(self.render_input_box(
+                            .child(self.render_row_input_box(
                                 "modal-s3-bucket",
                                 FocusedTarget::ProfileS3Bucket,
                                 &self.draft.s3_bucket,
@@ -2917,7 +3352,7 @@ impl RtermxApp {
                                 palette,
                                 cx,
                             ))
-                            .child(self.render_input_box(
+                            .child(self.render_row_input_box(
                                 "modal-s3-region",
                                 FocusedTarget::ProfileS3Region,
                                 &self.draft.s3_region,
@@ -2926,7 +3361,7 @@ impl RtermxApp {
                                 cx,
                             )),
                     )
-                    .child(self.render_input_box(
+                    .child(self.render_col_input_box(
                         "modal-s3-endpoint",
                         FocusedTarget::ProfileS3Endpoint,
                         &self.draft.s3_endpoint,
@@ -2934,13 +3369,29 @@ impl RtermxApp {
                         palette,
                         cx,
                     ))
-                    .child(self.render_input_box(
+                    .child(self.render_col_input_box(
                         "modal-s3-prefix",
                         FocusedTarget::ProfileS3Prefix,
                         &self.draft.s3_prefix,
                         "Key Prefix (optional)",
                         palette,
                         cx,
+                    ))
+                    .child(div().flex().flex_row().items_center().gap(px(8.0)).child(
+                        action_button(
+                            "modal-s3-path-style",
+                            if self.draft.s3_path_style {
+                                "Force Path Style: ON ✓"
+                            } else {
+                                "Force Path Style: OFF"
+                            },
+                            self.draft.s3_path_style,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.draft.s3_path_style = !this.draft.s3_path_style;
+                                cx.notify();
+                            }),
+                        ),
                     ));
             }
         }
@@ -2950,15 +3401,27 @@ impl RtermxApp {
         }
 
         div()
+            .id("new-profile-modal-backdrop")
+            .debug_selector(|| "new-profile-modal-backdrop".to_string())
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
             .bg(gpui::rgba(0x00000099))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_new_profile_modal();
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
-                    .w(px(500.0))
+                    .id("new-profile-modal-card")
+                    .debug_selector(|| "new-profile-modal-card".to_string())
+                    .w(px(540.0))
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
@@ -2967,6 +3430,9 @@ impl RtermxApp {
                     .bg(palette.bg_surface)
                     .border_1()
                     .border_color(palette.border)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         div()
                             .text_base()
@@ -3017,7 +3483,7 @@ impl RtermxApp {
                     .flex()
                     .flex_row()
                     .gap(px(8.0))
-                    .child(self.render_input_box(
+                    .child(self.render_row_input_box(
                         "modal-host",
                         FocusedTarget::ProfileHost,
                         &self.draft.host,
@@ -3025,7 +3491,7 @@ impl RtermxApp {
                         palette,
                         cx,
                     ))
-                    .child(self.render_input_box(
+                    .child(self.render_row_input_box(
                         "modal-port",
                         FocusedTarget::ProfilePort,
                         &self.draft.port,
@@ -3034,7 +3500,7 @@ impl RtermxApp {
                         cx,
                     )),
             )
-            .child(self.render_input_box(
+            .child(self.render_col_input_box(
                 "modal-username",
                 FocusedTarget::ProfileUsername,
                 &self.draft.username,
@@ -3083,7 +3549,7 @@ impl RtermxApp {
                 }),
             ));
 
-        for term in self.settings.settings().all_terminals().into_iter().take(4) {
+        for term in self.settings.settings().all_terminals() {
             let tid = term.id.clone();
             let active = self
                 .draft
@@ -3148,7 +3614,24 @@ impl Focusable for RtermxApp {
 }
 
 impl Render for RtermxApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Dynamically synchronize active embedded PTY grid dimensions with window size.
+        if let Some(tab) = self.active_tab()
+            && matches!(tab.kind, TabKind::LocalTerminal { .. })
+        {
+            let vp = window.viewport_size();
+            let vp_w = f32::from(vp.width);
+            let vp_h = f32::from(vp.height);
+            if vp_w > 360.0 && vp_h > 240.0 {
+                let font_size = self.settings.settings().embedded_font_size.clamp(8.0, 36.0);
+                let avail_w = (vp_w - 290.0 - 48.0).max(80.0);
+                let avail_h = (vp_h - 190.0).max(60.0);
+                let cols = (avail_w / (font_size * 0.62)).floor() as u16;
+                let rows = (avail_h / (font_size * 1.45)).floor() as u16;
+                tab.resize_terminal(TerminalSize::clamped(cols, rows));
+            }
+        }
+
         let palette = ThemePalette::for_mode(self.is_dark_mode());
 
         let active_viewport = match self.active_tab.and_then(|idx| self.tabs.get(idx)) {
@@ -3183,6 +3666,7 @@ impl Render for RtermxApp {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
+                            .min_h(px(0.0))
                             .h_full()
                             .flex()
                             .flex_col()
@@ -3202,6 +3686,8 @@ impl Render for RtermxApp {
 
 fn badge(label: impl Into<SharedString>, bg: gpui::Rgba, fg: gpui::Rgba) -> AnyElement {
     div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(4.0))
@@ -3227,14 +3713,19 @@ fn alert_box(message: impl Into<SharedString>, bg: gpui::Rgba, fg: gpui::Rgba) -
 }
 
 fn action_button(
-    id: impl Into<gpui::ElementId>,
+    id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     primary: bool,
     palette: ThemePalette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let id_str: SharedString = id.into();
+    let selector = id_str.to_string();
     div()
-        .id(id.into())
+        .id(id_str)
+        .debug_selector(move || selector)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(10.0))
         .py(px(5.0))
         .rounded(px(6.0))
@@ -3274,6 +3765,14 @@ fn key_event_to_pty_bytes(event: &KeyDownEvent) -> Option<Vec<u8>> {
             if byte.is_ascii_lowercase() {
                 return Some(vec![byte - b'a' + 1]);
             }
+            return match byte {
+                b'[' => Some(vec![0x1b]),
+                b'\\' => Some(vec![0x1c]),
+                b']' => Some(vec![0x1d]),
+                b'^' | b'6' => Some(vec![0x1e]),
+                b'_' | b'-' => Some(vec![0x1f]),
+                _ => None,
+            };
         }
         return None;
     }
@@ -3285,7 +3784,11 @@ fn key_event_to_pty_bytes(event: &KeyDownEvent) -> Option<Vec<u8>> {
     match key {
         "enter" => Some(vec![b'\r']),
         "space" => Some(vec![b' ']),
-        "backspace" => Some(vec![0x7f]),
+        "backspace" => Some(if mods.alt {
+            vec![0x1b, 0x7f]
+        } else {
+            vec![0x7f]
+        }),
         "tab" => Some(vec![b'\t']),
         "escape" => Some(vec![0x1b]),
         "up" => Some(b"\x1b[A".to_vec()),
@@ -3294,8 +3797,22 @@ fn key_event_to_pty_bytes(event: &KeyDownEvent) -> Option<Vec<u8>> {
         "left" => Some(b"\x1b[D".to_vec()),
         "home" => Some(b"\x1b[H".to_vec()),
         "end" => Some(b"\x1b[F".to_vec()),
+        "pageup" => Some(b"\x1b[5~".to_vec()),
+        "pagedown" => Some(b"\x1b[6~".to_vec()),
+        "insert" => Some(b"\x1b[2~".to_vec()),
         "delete" => Some(b"\x1b[3~".to_vec()),
         _ => {
+            if mods.alt && key.len() == 1 {
+                let ch = key.chars().next()?;
+                if ch.is_ascii_graphic() {
+                    let out = if mods.shift {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch
+                    };
+                    return Some(vec![0x1b, out as u8]);
+                }
+            }
             if let Some(s) = event
                 .keystroke
                 .key_char

@@ -11,6 +11,9 @@ pub enum PluginError {
     #[error("plugin not found in catalog or installed directory: {0}")]
     NotFound(String),
 
+    #[error("plugin '{0}' is installed but disabled")]
+    Disabled(String),
+
     #[error("no plugin binary available for target '{target}' in catalog entry '{plugin_id}'")]
     TargetUnsupported { plugin_id: String, target: String },
 

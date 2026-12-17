@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui::{Focusable, TestAppContext};
-use rtermx_app::{FocusedTarget, ProtocolFilter, RtermxApp, TabKind};
+use gpui::{Focusable, Modifiers, TestAppContext, px, size};
+use rtermx_app::{FocusedTarget, ProtocolFilter, RtermxApp, TabKind, parent_path_for_protocol};
 use rtermx_core::{
     ConnectionConfig, ConnectionProfile, LaunchSpec, LocalTerminalConfig, ProfileStore,
     ProtocolError, ProtocolKind, SettingsStore, ShellSession, SshConfig, TerminalTarget,
@@ -364,7 +364,7 @@ fn embedded_terminal_local_files_and_tcp_probe_work_end_to_end(cx: &mut TestAppC
     view.update(visual_cx, |app, cx| {
         app.open_local_files_tab(LocalFs::new(&root));
         let tab = app.active_tab_mut().unwrap();
-        tab.navigate_dir(subdir.display().to_string());
+        tab.navigate_dir(subdir.display().to_string()).unwrap();
         let file_entry = match &tab.kind {
             TabKind::FileBrowser { entries, .. } => entries
                 .iter()
@@ -373,7 +373,7 @@ fn embedded_terminal_local_files_and_tcp_probe_work_end_to_end(cx: &mut TestAppC
                 .expect("hello.txt should be listed"),
             _ => panic!("expected FileBrowser tab"),
         };
-        tab.preview_file(&file_entry);
+        tab.preview_file(&file_entry).unwrap();
         match &tab.kind {
             TabKind::FileBrowser {
                 selected_preview: Some(preview),
@@ -476,4 +476,282 @@ fn gpui_keystrokes_drive_inputs_modal_escape_and_direct_pty_typing(cx: &mut Test
         thread::sleep(Duration::from_millis(25));
     }
     assert!(found, "expected direct GPUI keystrokes to execute in PTY");
+}
+
+#[gpui::test]
+fn gpui_layout_bounds_custom_terminal_modal_and_click_focus_work(cx: &mut TestAppContext) {
+    let mut store = ProfileStore::new_in_memory();
+    store
+        .add(ConnectionProfile::new(
+            "local-click",
+            "Click Shell",
+            ConnectionConfig::LocalTerminal(LocalTerminalConfig {
+                shell: Some(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into()),
+                ..LocalTerminalConfig::default()
+            }),
+        ))
+        .unwrap();
+
+    let (view, visual_cx) = cx.add_window_view(|_window, cx| RtermxApp::new(store, cx));
+    visual_cx.simulate_resize(size(px(1260.0), px(780.0)));
+    visual_cx.run_until_parked();
+
+    // 1. Verify sidebar-search-input does NOT stretch vertically (regression for `.flex_1()` in flex_col).
+    let search_bounds = visual_cx
+        .debug_bounds("sidebar-search-input")
+        .expect("sidebar-search-input bounds");
+    let list_bounds = visual_cx
+        .debug_bounds("sidebar-profile-list")
+        .expect("sidebar-profile-list bounds");
+    let search_h = f32::from(search_bounds.size.height);
+    let list_h = f32::from(list_bounds.size.height);
+    assert!(
+        (16.0..=60.0).contains(&search_h),
+        "sidebar search input should be single-line height, got {search_h}px"
+    );
+    assert!(
+        list_h > 300.0,
+        "sidebar profile list should receive remaining height, got {list_h}px"
+    );
+
+    // 2. Add a custom terminal, open New Profile modal, and verify:
+    //    (a) custom terminal IS visible/selectable (regression for `.take(4)` hiding custom terminals)
+    //    (b) single-column inputs inside modal have proper non-collapsed single-line heights
+    //    (c) Tab cycles form focus cleanly and clicking backdrop closes the modal.
+    view.update(visual_cx, |app, cx| {
+        app.custom_term_draft_mut().id = "ghostty-nightly".into();
+        app.custom_term_draft_mut().name = "Ghostty Nightly".into();
+        app.custom_term_draft_mut().program = "ghostty".into();
+        assert!(app.save_custom_terminal_draft());
+        app.open_new_profile_modal(Some(ProtocolKind::Ssh));
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+
+    let custom_term_btn = visual_cx
+        .debug_bounds("modal-term-ghostty-nightly")
+        .expect("custom terminal must appear in New Profile modal");
+    assert!(f32::from(custom_term_btn.size.width) > 20.0);
+
+    for selector in [
+        "modal-profile-name",
+        "modal-profile-group",
+        "modal-username",
+        "modal-key-path",
+        "modal-jump-host",
+    ] {
+        let bounds = visual_cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing bounds for {selector}"));
+        let h = f32::from(bounds.size.height);
+        assert!(
+            (16.0..=60.0).contains(&h),
+            "modal input '{selector}' should have single-line height, got {h}px"
+        );
+    }
+
+    // Focus modal via clicking modal-profile-name, then press Tab -> moves to ProfileGroup.
+    let name_bounds = visual_cx.debug_bounds("modal-profile-name").unwrap();
+    visual_cx.simulate_click(name_bounds.center(), Modifiers::none());
+    visual_cx.run_until_parked();
+    assert_eq!(
+        view.read_with(visual_cx, |app, _| app.focused_target()),
+        FocusedTarget::ProfileName
+    );
+    visual_cx.simulate_keystrokes("tab");
+    visual_cx.run_until_parked();
+    assert_eq!(
+        view.read_with(visual_cx, |app, _| app.focused_target()),
+        FocusedTarget::ProfileGroup
+    );
+
+    // Clicking the modal backdrop closes the modal cleanly without clicking buttons underneath.
+    let backdrop_bounds = visual_cx
+        .debug_bounds("new-profile-modal-backdrop")
+        .unwrap();
+    let corner_click = gpui::point(
+        backdrop_bounds.origin.x + px(12.0),
+        backdrop_bounds.origin.y + px(12.0),
+    );
+    visual_cx.simulate_click(corner_click, Modifiers::none());
+    visual_cx.run_until_parked();
+    assert!(!view.read_with(visual_cx, |app, _| app.is_new_profile_modal_open()));
+
+    // 3. Click the sidebar "Open" button WITHOUT any manual window.focus() call in the test,
+    //    then immediately type keystrokes and verify the PTY executes them AND resizes dynamically!
+    let open_btn = visual_cx
+        .debug_bounds("open-local-click")
+        .expect("open-local-click button bounds");
+    visual_cx.simulate_click(open_btn.center(), Modifiers::none());
+    visual_cx.run_until_parked();
+
+    visual_cx.simulate_keystrokes("e c h o space C L I C K _ F O C U S _ O K enter");
+    visual_cx.run_until_parked();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found = false;
+    while Instant::now() < deadline {
+        found = view.read_with(visual_cx, |app, _| {
+            if let Some(tab) = app.active_tab()
+                && let TabKind::LocalTerminal { session, .. } = &tab.kind
+            {
+                return session
+                    .snapshot()
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("CLICK_FOCUS_OK"));
+            }
+            false
+        });
+        if found {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        found,
+        "clicking sidebar Open button must focus window so direct PTY typing works immediately"
+    );
+
+    // Resizing window dynamically resizes the embedded PTY grid.
+    let initial_cols = view.read_with(visual_cx, |app, _| match &app.active_tab().unwrap().kind {
+        TabKind::LocalTerminal { session, .. } => session.snapshot().cols,
+        _ => panic!("expected LocalTerminal"),
+    });
+    visual_cx.simulate_resize(size(px(820.0), px(520.0)));
+    visual_cx.run_until_parked();
+    let smaller_cols = view.read_with(visual_cx, |app, _| match &app.active_tab().unwrap().kind {
+        TabKind::LocalTerminal { session, .. } => session.snapshot().cols,
+        _ => panic!("expected LocalTerminal"),
+    });
+    assert!(
+        smaller_cols < initial_cols,
+        "expected PTY cols to shrink on window resize ({initial_cols} -> {smaller_cols})"
+    );
+}
+
+#[gpui::test]
+fn plugin_catalog_url_refresh_in_place_retry_and_protocol_parent_paths(cx: &mut TestAppContext) {
+    // 1. Verify protocol-aware parent paths for S3, SFTP, and SMB.
+    assert_eq!(
+        parent_path_for_protocol(ProtocolKind::S3, "logs/2026", ""),
+        Some("logs".to_string())
+    );
+    assert_eq!(
+        parent_path_for_protocol(ProtocolKind::S3, "logs", ""),
+        Some(String::new())
+    );
+    assert_eq!(parent_path_for_protocol(ProtocolKind::S3, "", ""), None);
+    assert_eq!(
+        parent_path_for_protocol(ProtocolKind::Sftp, "/var/www", "/"),
+        Some("/var".to_string())
+    );
+    assert_eq!(
+        parent_path_for_protocol(ProtocolKind::Sftp, "/var", "/"),
+        Some("/".to_string())
+    );
+    assert_eq!(parent_path_for_protocol(ProtocolKind::Sftp, "/", "/"), None);
+
+    // 2. Verify catalog URL refresh + in-place retry upgrading RemoteProfile -> FileBrowser
+    //    without duplicating tabs!
+    let temp = unique_temp_dir("inplace-retry");
+    let target = current_target_triple();
+    let payload = br#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"handshake"'*)
+      echo '{"id":1,"result":{"plugin_id":"rtermx-plugin-s3","version":"0.1.0","api_version":1,"protocols":["s3"],"capabilities":["remote_fs"]}}'
+      ;;
+    *'"fs.connect"'*)
+      echo '{"id":2,"result":{"session_id":"sess-1","protocol":"s3","root_path":""}}'
+      ;;
+    *'"fs.list_dir"'*)
+      echo '{"id":3,"result":{"entries":[{"name":"readme.txt","path":"readme.txt","kind":"file","size":5}]}}'
+      ;;
+    *'"shutdown"'*)
+      exit 0
+      ;;
+    *)
+      echo '{"id":99,"result":{"ok":true}}'
+      ;;
+  esac
+done
+"#
+    .to_vec();
+    let sha = compute_sha256_hex(&payload);
+    let bin_url = "https://example.invalid/s3.bin".to_string();
+    let cat_url = "https://example.invalid/catalog.toml".to_string();
+
+    let mut cat = rtermx_plugins::default_official_catalog();
+    cat.plugins
+        .iter_mut()
+        .find(|p| p.id == "rtermx-plugin-s3")
+        .unwrap()
+        .artifacts
+        .insert(
+            target,
+            PluginArtifact {
+                url: bin_url.clone(),
+                sha256: sha,
+                entrypoint: "rtermx-plugin-s3".into(),
+                size_kb: 1,
+            },
+        );
+    let cat_bytes = cat.to_toml_string().unwrap().into_bytes();
+
+    let plugin_manager = Arc::new(Mutex::new(PluginManager::new(
+        temp.join("plugins"),
+        temp.join("plugins.toml"),
+    )));
+    let launcher: Arc<dyn TerminalLauncher> = Arc::new(RecordingLauncher::default());
+    let downloader: Arc<dyn PluginDownloader> = Arc::new(MockDownloader::new([
+        (cat_url.clone(), cat_bytes),
+        (bin_url, payload),
+    ]));
+
+    let (view, visual_cx) = cx.add_window_view(|_window, cx| {
+        RtermxApp::with_dependencies(
+            ProfileStore::with_starter_profiles(),
+            SettingsStore::new_in_memory(),
+            plugin_manager,
+            launcher,
+            downloader,
+            cx,
+        )
+    });
+    visual_cx.run_until_parked();
+
+    view.update(visual_cx, |app, cx| {
+        app.set_quick_uri("s3://demo-bucket/logs?region=us-east-1");
+        app.open_quick_uri();
+        assert_eq!(app.tabs().len(), 1);
+
+        // Retry before plugin install updates tab in place (does NOT open duplicate tab).
+        assert!(!app.retry_active_remote_profile());
+        assert_eq!(app.tabs().len(), 1);
+
+        // Refresh catalog via URL and install plugin on demand.
+        assert!(app.refresh_plugin_catalog_from_url(&cat_url));
+        assert!(app.install_catalog_plugin("rtermx-plugin-s3"));
+        assert!(app.status_message().contains("SHA-256 verified"));
+
+        // On Unix where `/bin/sh` runs our test plugin script, retrying upgrades the RemoteProfile
+        // tab IN PLACE into a live FileBrowser tab (tab count stays 1, no duplicate!).
+        #[cfg(unix)]
+        {
+            assert!(app.retry_active_remote_profile());
+            assert_eq!(app.tabs().len(), 1);
+            match &app.active_tab().unwrap().kind {
+                TabKind::FileBrowser { entries, .. } => {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].name, "readme.txt");
+                }
+                _ => panic!("expected RemoteProfile tab to upgrade in place into FileBrowser"),
+            }
+        }
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+
+    let _ = fs::remove_dir_all(&temp);
 }

@@ -201,4 +201,59 @@ mod tests {
         assert!(dl.download("http://example.com/plugin").is_err());
         assert!(dl.download("ftp://example.com/plugin").is_err());
     }
+
+    #[test]
+    fn resolves_macos_app_bundle_executable_when_program_not_in_path() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("rtermx-bundle-test-{}-{nanos}", std::process::id()));
+        let bundle = root.join("FakeTerm.app");
+        let macos_dir = bundle.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        let fake_bin = macos_dir.join("rtermx-fake-term-bin");
+        std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let mut term = rtermx_core::ExternalTerminalProfile::custom(
+            "faketerm",
+            "FakeTerm",
+            "rtermx-fake-term-bin",
+        );
+        term.app_bundle = Some(bundle.display().to_string());
+
+        let detected = detect_installed_terminals(&[term.clone()]);
+        assert_eq!(detected.len(), 1);
+        assert!(detected[0].available);
+        assert_eq!(detected[0].resolved_path.as_ref(), Some(&fake_bin));
+
+        let launcher = RecordingLauncher::default();
+        let profile = ConnectionProfile::new(
+            "local-fake",
+            "Fake",
+            ConnectionConfig::LocalTerminal(LocalTerminalConfig::default()),
+        );
+        let spec = launch_profile_in_terminal(&profile, &term, &launcher).unwrap();
+        assert_eq!(spec.program, fake_bin.display().to_string());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_launcher_surfaces_macos_open_errors_instead_of_silently_succeeding() {
+        let spec = LaunchSpec {
+            program: "open".into(),
+            args: vec!["-na".into(), "NonExistentRtermxTestApp99999".into()],
+            working_dir: None,
+            env: Default::default(),
+        };
+        let err = SystemTerminalLauncher.launch(&spec).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("failed to launch external terminal"),
+            "expected macOS open failure to surface as ProtocolError::Io, got: {msg}"
+        );
+    }
 }

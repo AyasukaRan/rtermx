@@ -1,22 +1,26 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rtermx_core::{ConnectionProfile, FileEntry, ProtocolError, ProtocolKind, RemoteFs};
 use rtermx_plugins::{
     FsBytesResult, FsCloseParams, FsConnectParams, FsConnectResult, FsEntriesResult, FsPathParams,
     FsReadParams, FsRenameParams, FsStatResult, FsWriteParams, HandshakeInfo, InstalledPlugin,
-    PLUGIN_API_VERSION, PluginCapability, PluginDownloader, PluginError, PluginManager,
-    PluginRequest, PluginResponse, RemoteFsProvider, decode_bytes_base64, encode_bytes_base64,
-    methods, rpc_error_to_protocol_error,
+    MAX_RPC_LINE_BYTES, PLUGIN_API_VERSION, PluginCapability, PluginDownloader, PluginError,
+    PluginManager, PluginRequest, PluginResponse, RemoteFsProvider, decode_bytes_base64,
+    encode_bytes_base64, methods, read_bounded_line, rpc_error_to_protocol_error,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 const MAX_PLUGIN_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PLUGIN_STDERR_BYTES: usize = 8 * 1024;
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(150);
 
 /// Desktop plugin downloader supporting `file://` local packages and `https://` downloads via
 /// system `curl` (avoiding bundling heavy TLS/HTTP crates into the core desktop binary).
@@ -27,11 +31,8 @@ impl PluginDownloader for DesktopPluginDownloader {
     fn download(&self, url: &str) -> Result<Vec<u8>, PluginError> {
         let trimmed = url.trim();
         if let Some(path_str) = trimmed.strip_prefix("file://") {
-            let path = Path::new(path_str);
-            let bytes = fs::read(path).map_err(|source| PluginError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            let path = normalize_file_url_path(path_str);
+            let bytes = fs::read(&path).map_err(|source| PluginError::Io { path, source })?;
             if bytes.len() > MAX_PLUGIN_DOWNLOAD_BYTES {
                 return Err(PluginError::DownloadFailed {
                     url: trimmed.to_string(),
@@ -88,9 +89,24 @@ impl PluginDownloader for DesktopPluginDownloader {
     }
 }
 
+fn normalize_file_url_path(raw: &str) -> PathBuf {
+    let stripped = raw.strip_prefix("localhost").unwrap_or(raw);
+    if cfg!(windows) {
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return PathBuf::from(&stripped[1..]);
+        }
+    }
+    Path::new(stripped).to_path_buf()
+}
+
 struct RpcChannel {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
 }
 
@@ -102,12 +118,14 @@ pub struct ProcessRemoteFs {
     root_path: String,
     session_id: String,
     next_id: AtomicU64,
+    healthy: AtomicBool,
+    stderr_tail: Arc<Mutex<String>>,
     channel: Mutex<RpcChannel>,
 }
 
 impl ProcessRemoteFs {
-    /// Spawns a verified plugin binary, validates the `handshake` API version, and opens a remote
-    /// filesystem session for `profile`.
+    /// Spawns a verified plugin binary, validates the `handshake` API version, protocols, and
+    /// capabilities, and opens a remote filesystem session for `profile`.
     pub fn spawn_and_connect(
         plugin: &InstalledPlugin,
         profile: &ConnectionProfile,
@@ -116,7 +134,7 @@ impl ProcessRemoteFs {
             .current_dir(&plugin.install_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| ProtocolError::PluginError {
                 plugin_id: plugin.manifest.id.clone(),
@@ -141,15 +159,36 @@ impl ProcessRemoteFs {
                 message: "plugin stdout pipe unavailable".into(),
             })?;
 
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            let _ = thread::Builder::new()
+                .name("rtermx-plugin-stderr".to_string())
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = stderr
+                        .take(MAX_PLUGIN_STDERR_BYTES as u64)
+                        .read_to_end(&mut buf);
+                    let text = String::from_utf8_lossy(&buf).trim().to_string();
+                    if !text.is_empty()
+                        && let Ok(mut guard) = tail.lock()
+                    {
+                        *guard = text;
+                    }
+                });
+        }
+
         let mut client = Self {
             plugin_id: plugin.manifest.id.clone(),
             protocol: profile.kind(),
             root_path: "/".to_string(),
             session_id: String::new(),
             next_id: AtomicU64::new(1),
+            healthy: AtomicBool::new(true),
+            stderr_tail,
             channel: Mutex::new(RpcChannel {
                 child,
-                stdin,
+                stdin: Some(stdin),
                 stdout: BufReader::new(stdout),
             }),
         };
@@ -161,6 +200,21 @@ impl ProcessRemoteFs {
                 message: format!(
                     "incompatible plugin API v{} (host requires v{PLUGIN_API_VERSION})",
                     handshake.api_version
+                ),
+            });
+        }
+        if !handshake.capabilities.contains(&PluginCapability::RemoteFs) {
+            return Err(ProtocolError::PluginError {
+                plugin_id: client.plugin_id.clone(),
+                message: "plugin handshake does not advertise 'remote_fs' capability".into(),
+            });
+        }
+        if !handshake.protocols.contains(&profile.kind()) {
+            return Err(ProtocolError::PluginError {
+                plugin_id: client.plugin_id.clone(),
+                message: format!(
+                    "plugin handshake does not support protocol {}",
+                    profile.kind().display_name()
                 ),
             });
         }
@@ -182,6 +236,17 @@ impl ProcessRemoteFs {
         &self.plugin_id
     }
 
+    fn stderr_suffix(&self) -> String {
+        // Give stderr drain thread a tiny chance to flush after sudden child exit.
+        thread::sleep(Duration::from_millis(10));
+        self.stderr_tail
+            .lock()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" (stderr: {s})"))
+            .unwrap_or_default()
+    }
+
     fn call<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, ProtocolError> {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = PluginRequest {
@@ -197,31 +262,53 @@ impl ProcessRemoteFs {
             .lock()
             .map_err(|_| ProtocolError::Other("plugin RPC lock poisoned".into()))?;
 
-        guard
-            .stdin
-            .write_all(encoded.as_bytes())
-            .and_then(|()| guard.stdin.write_all(b"\n"))
-            .and_then(|()| guard.stdin.flush())
-            .map_err(|err| ProtocolError::PluginError {
-                plugin_id: self.plugin_id.clone(),
-                message: format!("failed to write RPC request '{method}': {err}"),
-            })?;
-
-        let mut line = String::new();
-        let bytes_read =
-            guard
-                .stdout
-                .read_line(&mut line)
-                .map_err(|err| ProtocolError::PluginError {
-                    plugin_id: self.plugin_id.clone(),
-                    message: format!("failed to read RPC response for '{method}': {err}"),
-                })?;
-        if bytes_read == 0 {
+        let Some(stdin) = guard.stdin.as_mut() else {
+            self.healthy.store(false, Ordering::Release);
             return Err(ProtocolError::PluginError {
                 plugin_id: self.plugin_id.clone(),
-                message: format!("plugin exited unexpectedly while handling '{method}'"),
+                message: format!("plugin channel closed before '{method}'"),
+            });
+        };
+
+        if let Err(err) = stdin
+            .write_all(encoded.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+        {
+            self.healthy.store(false, Ordering::Release);
+            return Err(ProtocolError::PluginError {
+                plugin_id: self.plugin_id.clone(),
+                message: format!(
+                    "failed to write RPC request '{method}': {err}{}",
+                    self.stderr_suffix()
+                ),
             });
         }
+
+        let line = match read_bounded_line(&mut guard.stdout, MAX_RPC_LINE_BYTES, "<plugin-stdout>")
+        {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                self.healthy.store(false, Ordering::Release);
+                return Err(ProtocolError::PluginError {
+                    plugin_id: self.plugin_id.clone(),
+                    message: format!(
+                        "plugin exited unexpectedly while handling '{method}'{}",
+                        self.stderr_suffix()
+                    ),
+                });
+            }
+            Err(err) => {
+                self.healthy.store(false, Ordering::Release);
+                return Err(ProtocolError::PluginError {
+                    plugin_id: self.plugin_id.clone(),
+                    message: format!(
+                        "failed to read RPC response for '{method}': {err}{}",
+                        self.stderr_suffix()
+                    ),
+                });
+            }
+        };
 
         let resp: PluginResponse =
             serde_json::from_str(line.trim()).map_err(|err| ProtocolError::PluginError {
@@ -353,15 +440,52 @@ impl RemoteFs for ProcessRemoteFs {
 
 impl Drop for ProcessRemoteFs {
     fn drop(&mut self) {
-        if !self.session_id.is_empty()
-            && let Ok(params) = serde_json::to_value(FsCloseParams {
-                session_id: self.session_id.clone(),
-            })
-        {
-            let _: Result<Value, _> = self.call(methods::FS_CLOSE, params);
-        }
-        let _: Result<Value, _> = self.call(methods::SHUTDOWN, serde_json::json!({}));
         if let Ok(mut guard) = self.channel.lock() {
+            // Send best-effort non-blocking shutdown requests and immediately drop stdin to
+            // signal EOF, preventing Drop from ever deadlocking on a hung plugin process.
+            if self.healthy.load(Ordering::Acquire)
+                && let Some(mut stdin) = guard.stdin.take()
+            {
+                if !self.session_id.is_empty()
+                    && let Ok(params) = serde_json::to_value(FsCloseParams {
+                        session_id: self.session_id.clone(),
+                    })
+                {
+                    let req = PluginRequest {
+                        id: self.next_id.fetch_add(1, Ordering::Relaxed),
+                        method: methods::FS_CLOSE.to_string(),
+                        params,
+                    };
+                    if let Ok(line) = serde_json::to_string(&req) {
+                        let _ = stdin.write_all(line.as_bytes());
+                        let _ = stdin.write_all(b"\n");
+                    }
+                }
+                let shutdown = PluginRequest {
+                    id: self.next_id.fetch_add(1, Ordering::Relaxed),
+                    method: methods::SHUTDOWN.to_string(),
+                    params: serde_json::json!({}),
+                };
+                if let Ok(line) = serde_json::to_string(&shutdown) {
+                    let _ = stdin.write_all(line.as_bytes());
+                    let _ = stdin.write_all(b"\n");
+                }
+                let _ = stdin.flush();
+                drop(stdin);
+            } else {
+                drop(guard.stdin.take());
+            }
+
+            let deadline = Instant::now() + SHUTDOWN_GRACE_PERIOD;
+            loop {
+                match guard.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => break,
+                }
+            }
             let _ = guard.child.kill();
             let _ = guard.child.wait();
         }

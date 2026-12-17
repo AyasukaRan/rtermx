@@ -56,12 +56,26 @@ impl TerminalTarget {
     }
 
     pub fn validate(&self) -> Result<(), CoreError> {
-        if let Self::External { terminal_id } = self
-            && terminal_id.trim().is_empty()
-        {
-            return Err(CoreError::Validation(
-                "external terminal_id cannot be empty".into(),
-            ));
+        if let Self::External { terminal_id } = self {
+            let id = terminal_id.trim();
+            if id.is_empty() || id != terminal_id {
+                return Err(CoreError::Validation(
+                    "external terminal_id cannot be empty or have surrounding whitespace".into(),
+                ));
+            }
+            if id == "." || id == ".." || id.contains("..") {
+                return Err(CoreError::Validation(format!(
+                    "external terminal_id '{id}' contains disallowed traversal sequence"
+                )));
+            }
+            if !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Err(CoreError::Validation(format!(
+                    "external terminal_id '{id}' may only contain ASCII letters, digits, '-', '_', '.'"
+                )));
+            }
         }
         Ok(())
     }
@@ -272,7 +286,7 @@ pub fn builtin_terminal_presets_for_os(os: &str) -> Vec<ExternalTerminalProfile>
                 base_args: Vec::new(),
                 working_dir_args: vec!["--directory".to_string(), "{cwd}".to_string()],
                 title_args: vec!["--title".to_string(), "{title}".to_string()],
-                exec_args: Vec::new(),
+                exec_args: vec!["--".to_string()],
                 app_bundle: Some("kitty.app".to_string()),
                 env: BTreeMap::new(),
                 builtin: true,
@@ -313,7 +327,7 @@ pub fn builtin_terminal_presets_for_os(os: &str) -> Vec<ExternalTerminalProfile>
                 base_args: Vec::new(),
                 working_dir_args: vec!["-d".to_string(), "{cwd}".to_string()],
                 title_args: vec!["--title".to_string(), "{title}".to_string()],
-                exec_args: Vec::new(),
+                exec_args: vec!["--".to_string()],
                 app_bundle: None,
                 env: BTreeMap::new(),
                 builtin: true,
@@ -393,7 +407,7 @@ pub fn builtin_terminal_presets_for_os(os: &str) -> Vec<ExternalTerminalProfile>
                 base_args: Vec::new(),
                 working_dir_args: vec!["--directory".to_string(), "{cwd}".to_string()],
                 title_args: vec!["--title".to_string(), "{title}".to_string()],
-                exec_args: Vec::new(),
+                exec_args: vec!["--".to_string()],
                 app_bundle: None,
                 env: BTreeMap::new(),
                 builtin: true,
@@ -406,7 +420,7 @@ pub fn builtin_terminal_presets_for_os(os: &str) -> Vec<ExternalTerminalProfile>
                 base_args: Vec::new(),
                 working_dir_args: vec!["--working-directory={cwd}".to_string()],
                 title_args: vec!["--title={title}".to_string()],
-                exec_args: Vec::new(),
+                exec_args: vec!["--".to_string()],
                 app_bundle: None,
                 env: BTreeMap::new(),
                 builtin: true,
@@ -501,6 +515,16 @@ pub fn build_local_launch_spec(
         }
     }
 
+    let mut env = terminal.env.clone();
+    env.extend(config.env.clone());
+
+    // Ghostty supports `--env=KEY=VALUE` directly, ensuring env vars survive macOS `open -na`.
+    if terminal.preset == TerminalPreset::Ghostty {
+        for (key, value) in &env {
+            args.push(format!("--env={key}={value}"));
+        }
+    }
+
     // Only pass an explicit command if the profile specifies a custom shell or args;
     // otherwise let the external terminal (e.g. Ghostty) spawn its own configured login shell.
     let explicit_shell = config
@@ -516,9 +540,6 @@ pub fn build_local_launch_spec(
             args.extend(config.args.iter().cloned());
         }
     }
-
-    let mut env = terminal.env.clone();
-    env.extend(config.env.clone());
 
     // macOS `open -na <App> --args` should omit trailing `--args` when no app args follow.
     if args.last().is_some_and(|a| a == "--args") {
@@ -557,6 +578,11 @@ pub fn build_ssh_launch_spec(
             args.push(tmpl.replace("{title}", title));
         }
     }
+    if terminal.preset == TerminalPreset::Ghostty {
+        for (key, value) in &terminal.env {
+            args.push(format!("--env={key}={value}"));
+        }
+    }
     args.extend(terminal.exec_args.iter().cloned());
     args.extend(ssh_argv);
 
@@ -592,6 +618,7 @@ pub fn build_ssh_argv(config: &SshConfig) -> Vec<String> {
         argv.push("-o".to_string());
         argv.push(format!("ServerAliveInterval={}", config.keepalive_secs));
     }
+    argv.push("--".to_string());
     argv.push(format!("{}@{}", config.username.trim(), config.host.trim()));
     argv
 }
@@ -699,6 +726,7 @@ mod tests {
                 "bastion.internal",
                 "-o",
                 "ServerAliveInterval=30",
+                "--",
                 "ops@10.0.1.50",
             ]
         );
@@ -708,11 +736,14 @@ mod tests {
     fn ghostty_linux_and_windows_terminal_presets_work() {
         let linux = builtin_terminal_presets_for_os("linux");
         let ghostty_linux = linux.iter().find(|t| t.id == "ghostty").unwrap();
+        let mut local_env = BTreeMap::new();
+        local_env.insert("RTERMX_ENV".into(), "dev".into());
         let spec = build_local_launch_spec(
             ghostty_linux,
             &LocalTerminalConfig {
                 shell: Some("/bin/zsh".into()),
                 working_dir: Some(PathBuf::from("/home/user")),
+                env: local_env,
                 ..LocalTerminalConfig::default()
             },
             None,
@@ -721,8 +752,31 @@ mod tests {
         assert_eq!(spec.program, "ghostty");
         assert_eq!(
             spec.args,
-            vec!["--working-directory=/home/user", "-e", "/bin/zsh"]
+            vec![
+                "--working-directory=/home/user",
+                "--env=RTERMX_ENV=dev",
+                "-e",
+                "/bin/zsh"
+            ]
         );
+
+        let ssh = SshConfig {
+            host: "10.0.0.5".into(),
+            port: 2222,
+            username: "ops".into(),
+            ..SshConfig::default()
+        };
+
+        // Kitty and Foot must separate ssh flags (`-p`, `-o`) with `--` so terminal CLI doesn't parse them.
+        for id in ["kitty", "foot"] {
+            let term = linux.iter().find(|t| t.id == id).unwrap();
+            let ssh_spec = build_ssh_launch_spec(term, &ssh, Some("Box")).unwrap();
+            let sep_idx = ssh_spec.args.iter().position(|a| a == "--").unwrap();
+            assert_eq!(
+                ssh_spec.args.get(sep_idx + 1).map(String::as_str),
+                Some("ssh")
+            );
+        }
 
         let windows = builtin_terminal_presets_for_os("windows");
         let wt = windows.iter().find(|t| t.id == "windows-terminal").unwrap();
@@ -737,6 +791,10 @@ mod tests {
         .unwrap();
         assert_eq!(wt_spec.program, "wt");
         assert_eq!(wt_spec.args, vec!["-d", "C:\\Workspace", "--title", "Work"]);
+
+        // Windows Terminal SSH must also include `--` before `ssh -p 2222` so `wt` doesn't treat `-p` as profile.
+        let wt_ssh = build_ssh_launch_spec(wt, &ssh, Some("Prod")).unwrap();
+        assert_eq!(wt_ssh.args[..4], ["--title", "Prod", "--", "ssh"]);
     }
 
     #[test]
@@ -750,5 +808,14 @@ mod tests {
 
         bad.program = "/Applications/Ghostty.app/Contents/MacOS/ghostty".into();
         assert!(bad.validate().is_ok());
+
+        assert!(TerminalTarget::external("../evil").validate().is_err());
+        assert!(TerminalTarget::external("bad id").validate().is_err());
+        assert!(TerminalTarget::external(" ghostty ").validate().is_err());
+        assert!(
+            TerminalTarget::external("ghostty-nightly")
+                .validate()
+                .is_ok()
+        );
     }
 }

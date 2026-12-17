@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -8,6 +8,40 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{PLUGIN_API_VERSION, PluginCapability, PluginError};
+
+/// Maximum single NDJSON RPC line length (16 MiB) accepted by host or plugin to prevent OOM.
+pub const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads a single UTF-8 NDJSON line up to `max_bytes`, failing cleanly if exceeded.
+pub fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    path_label: &str,
+) -> Result<Option<String>, PluginError> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let read = reader
+        .take(limit)
+        .read_until(b'\n', &mut buf)
+        .map_err(|source| PluginError::Io {
+            path: path_label.into(),
+            source,
+        })?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(PluginError::Rpc {
+            code: "frame_too_large".to_string(),
+            message: format!("RPC message exceeds maximum frame size of {max_bytes} bytes"),
+        });
+    }
+    let text = String::from_utf8(buf).map_err(|err| PluginError::Rpc {
+        code: "invalid_utf8".to_string(),
+        message: err.to_string(),
+    })?;
+    Ok(Some(text))
+}
 
 /// Standard JSON-RPC method names spoken between `rtermx` host and out-of-process plugins.
 pub mod methods {
@@ -205,19 +239,8 @@ where
 {
     let mut sessions: BTreeMap<String, Box<dyn RemoteFs>> = BTreeMap::new();
     let mut next_session_id: u64 = 1;
-    let mut line = String::new();
 
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|source| PluginError::Io {
-                path: "<plugin-stdin>".into(),
-                source,
-            })?;
-        if read == 0 {
-            break;
-        }
+    while let Some(line) = read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES, "<plugin-stdin>")? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

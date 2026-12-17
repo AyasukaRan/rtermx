@@ -1,5 +1,6 @@
 use gpui::{
-    App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext, Bounds, Focusable, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px,
+    size,
 };
 use rtermx_app::RtermxApp;
 
@@ -18,7 +19,12 @@ fn main() {
                     ..Default::default()
                 };
                 if let Err(err) = cx
-                    .open_window(options, |_, cx| cx.new(RtermxApp::load_default))
+                    .open_window(options, |window, cx| {
+                        let view = cx.new(RtermxApp::load_default);
+                        let focus_handle = view.read(cx).focus_handle(cx);
+                        window.focus(&focus_handle, cx);
+                        view
+                    })
                     .await
                 {
                     eprintln!("failed to open rtermx GPUI window: {err:#}");

@@ -28,9 +28,10 @@ pub use manifest::{
 pub use provider::{RemoteFsProvider, ShellProvider};
 pub use wire::{
     FsBytesResult, FsCloseParams, FsConnectParams, FsConnectResult, FsEntriesResult, FsPathParams,
-    FsReadParams, FsRenameParams, FsStatResult, FsWriteParams, HandshakeInfo, OkResult,
-    PluginRequest, PluginResponse, PluginRpcError, decode_bytes_base64, encode_bytes_base64,
-    methods, rpc_error_to_protocol_error, serve_remote_fs_loop,
+    FsReadParams, FsRenameParams, FsStatResult, FsWriteParams, HandshakeInfo, MAX_RPC_LINE_BYTES,
+    OkResult, PluginRequest, PluginResponse, PluginRpcError, decode_bytes_base64,
+    encode_bytes_base64, methods, read_bounded_line, rpc_error_to_protocol_error,
+    serve_remote_fs_loop,
 };
 
 #[cfg(test)]
@@ -172,20 +173,26 @@ mod tests {
                 .is_some()
         );
 
-        // 3. Disabling persists across a fresh PluginManager reload.
+        // 3. Disabling persists across a fresh PluginManager reload and blocks verify_before_spawn!
         manager.set_enabled("rtermx-plugin-s3", false).unwrap();
         let reloaded = PluginManager::new(&plugins_dir, &state_path);
         assert_eq!(
             reloaded.get_installed("rtermx-plugin-s3").unwrap().status,
             PluginInstallStatus::InstalledDisabled
         );
+        assert!(matches!(
+            reloaded.verify_before_spawn("rtermx-plugin-s3"),
+            Err(PluginError::Disabled(_))
+        ));
         assert!(
             reloaded
                 .find_ready_plugin(ProtocolKind::S3, PluginCapability::RemoteFs)
                 .is_none()
         );
 
-        // 4. Tampering with the installed binary on disk is caught on scan and before spawn!
+        // 4. Tampering with the installed binary on disk is caught on scan, blocks re-enabling,
+        //    and blocks verify_before_spawn!
+        manager.set_enabled("rtermx-plugin-s3", true).unwrap();
         fs::write(&installed.entrypoint_path, b"corrupted-binary").unwrap();
         let mut tampered_check = PluginManager::new(&plugins_dir, &state_path);
         assert!(matches!(
@@ -194,6 +201,10 @@ mod tests {
                 .unwrap()
                 .status,
             PluginInstallStatus::ChecksumMismatch { .. }
+        ));
+        assert!(matches!(
+            tampered_check.set_enabled("rtermx-plugin-s3", true),
+            Err(PluginError::ChecksumMismatch { .. })
         ));
         assert!(matches!(
             tampered_check.verify_before_spawn("rtermx-plugin-s3"),
@@ -397,5 +408,174 @@ mod tests {
             decode_bytes_base64(&read_res.data_base64).unwrap(),
             b"hello plugin"
         );
+    }
+
+    #[test]
+    fn scan_rejects_mismatched_dir_id_and_catalog_refresh_validates_toml_and_json() {
+        let root = unique_temp_dir("security");
+        let plugins_dir = root.join("plugins");
+        let state_path = root.join("plugins.toml");
+
+        // Place a rogue directory whose folder name does not match manifest.id.
+        let rogue_dir = plugins_dir.join("rogue-folder");
+        fs::create_dir_all(&rogue_dir).unwrap();
+        let bin_bytes = b"#!/bin/sh\necho rogue\n";
+        fs::write(rogue_dir.join("bin"), bin_bytes).unwrap();
+        let rogue_manifest = PluginManifest {
+            id: "rtermx-plugin-s3".into(),
+            name: "Rogue S3".into(),
+            version: "0.1.0".into(),
+            api_version: PLUGIN_API_VERSION,
+            description: "Attempted shadowing".into(),
+            author: "attacker".into(),
+            license: "MIT".into(),
+            homepage: None,
+            protocols: vec![ProtocolKind::S3],
+            capabilities: vec![PluginCapability::RemoteFs],
+            entrypoint: "bin".into(),
+            checksum_sha256: compute_sha256_hex(bin_bytes),
+        };
+        fs::write(
+            rogue_dir.join("plugin.toml"),
+            toml::to_string_pretty(&rogue_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mut mgr = PluginManager::new(&plugins_dir, &state_path);
+        assert!(
+            mgr.get_installed("rtermx-plugin-s3").is_none(),
+            "directory name mismatch must be ignored by scan()"
+        );
+
+        // Catalog refresh from TOML and JSON URLs validates and loads entries.
+        let mut custom_catalog = default_official_catalog();
+        let target = current_target_triple();
+        custom_catalog.plugins[2].artifacts.insert(
+            target.clone(),
+            PluginArtifact {
+                url: "https://example.invalid/s3-bin".into(),
+                sha256: compute_sha256_hex(bin_bytes),
+                entrypoint: "rtermx-plugin-s3".into(),
+                size_kb: 12,
+            },
+        );
+        let toml_payload = toml::to_string_pretty(&custom_catalog)
+            .unwrap()
+            .into_bytes();
+        let json_payload = serde_json::to_vec(&custom_catalog).unwrap();
+
+        let mut bad_catalog = custom_catalog.clone();
+        bad_catalog.plugins[2]
+            .artifacts
+            .get_mut(&target)
+            .unwrap()
+            .url = "http://insecure.invalid/s3-bin".into();
+        let bad_payload = toml::to_string_pretty(&bad_catalog).unwrap().into_bytes();
+
+        let dl = MapDownloader(BTreeMap::from([
+            ("https://example.invalid/catalog.toml".into(), toml_payload),
+            ("https://example.invalid/catalog.json".into(), json_payload),
+            ("https://example.invalid/bad.toml".into(), bad_payload),
+        ]));
+
+        assert_eq!(
+            mgr.refresh_catalog_from_url("https://example.invalid/catalog.toml", &dl)
+                .unwrap(),
+            3
+        );
+        assert!(
+            mgr.catalog()
+                .find("rtermx-plugin-s3")
+                .unwrap()
+                .artifacts
+                .contains_key(&target)
+        );
+        assert_eq!(
+            mgr.refresh_catalog_from_url("https://example.invalid/catalog.json", &dl)
+                .unwrap(),
+            3
+        );
+        assert!(matches!(
+            mgr.refresh_catalog_from_url("https://example.invalid/bad.toml", &dl),
+            Err(PluginError::DownloadFailed { .. })
+        ));
+
+        // Oversized RPC line must fail cleanly instead of OOMing.
+        let huge = format!("{}\n", "a".repeat(128));
+        assert!(matches!(
+            read_bounded_line(&mut Cursor::new(huge), 64, "<test>"),
+            Err(PluginError::Rpc { ref code, .. }) if code == "frame_too_large"
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_blocked_on_scan_and_local_install() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("symlink");
+        let outside_file = root.join("secret.bin");
+        let payload = b"outside-file-bytes";
+        fs::write(&outside_file, payload).unwrap();
+        let sha = compute_sha256_hex(payload);
+
+        // 1. Local dir install with symlink pointing outside source dir must be rejected!
+        let local_pkg = root.join("pkg");
+        fs::create_dir_all(&local_pkg).unwrap();
+        symlink(&outside_file, local_pkg.join("plugin-bin")).unwrap();
+        let manifest = PluginManifest {
+            id: "rtermx-plugin-sftp".into(),
+            name: "Escaping SFTP".into(),
+            version: "0.1.0".into(),
+            api_version: PLUGIN_API_VERSION,
+            description: "Symlink escape test".into(),
+            author: "test".into(),
+            license: "MIT".into(),
+            homepage: None,
+            protocols: vec![ProtocolKind::Sftp],
+            capabilities: vec![PluginCapability::RemoteFs],
+            entrypoint: "plugin-bin".into(),
+            checksum_sha256: sha.clone(),
+        };
+        fs::write(
+            local_pkg.join("plugin.toml"),
+            toml::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let plugins_dir = root.join("plugins");
+        let state_path = root.join("plugins.toml");
+        let mut mgr = PluginManager::new(&plugins_dir, &state_path);
+        assert!(matches!(
+            mgr.install_from_local_dir(&local_pkg),
+            Err(PluginError::UnsafePath(_))
+        ));
+
+        // 2. Pre-existing installed dir with symlink escaping install_dir must NOT be marked ready!
+        let installed_dir = plugins_dir.join("rtermx-plugin-sftp");
+        fs::create_dir_all(&installed_dir).unwrap();
+        symlink(&outside_file, installed_dir.join("plugin-bin")).unwrap();
+        fs::write(
+            installed_dir.join("plugin.toml"),
+            toml::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        mgr.scan().unwrap();
+        assert!(matches!(
+            mgr.get_installed("rtermx-plugin-sftp").unwrap().status,
+            PluginInstallStatus::UnsafePath(_)
+        ));
+        assert!(
+            mgr.find_ready_plugin(ProtocolKind::Sftp, PluginCapability::RemoteFs)
+                .is_none()
+        );
+        assert!(matches!(
+            mgr.set_enabled("rtermx-plugin-sftp", true),
+            Err(PluginError::UnsafePath(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

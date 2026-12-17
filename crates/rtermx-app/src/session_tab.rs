@@ -201,8 +201,27 @@ impl WorkspaceTab {
         Ok(())
     }
 
+    /// Resizes an embedded local PTY session if the viewport dimensions changed.
+    pub fn resize_terminal(&self, size: TerminalSize) {
+        if let TabKind::LocalTerminal { session, .. } = &self.kind {
+            let _ = session.resize(size);
+        }
+    }
+
+    /// Computes the protocol-aware parent directory for a file browser tab.
+    pub fn parent_path(&self) -> Option<String> {
+        if let TabKind::FileBrowser {
+            fs, current_path, ..
+        } = &self.kind
+        {
+            parent_path_for_protocol(fs.protocol(), current_path, &fs.root_path())
+        } else {
+            None
+        }
+    }
+
     /// Navigates a file browser tab (local or plugin-backed) to a directory path.
-    pub fn navigate_dir(&mut self, next_path: String) {
+    pub fn navigate_dir(&mut self, next_path: String) -> Result<(), String> {
         if let TabKind::FileBrowser {
             fs,
             current_path,
@@ -218,16 +237,21 @@ impl WorkspaceTab {
                     *entries = list;
                     *selected_preview = None;
                     *last_error = None;
+                    Ok(())
                 }
                 Err(err) => {
-                    *last_error = Some(err.to_string());
+                    let msg = err.to_string();
+                    *last_error = Some(msg.clone());
+                    Err(msg)
                 }
             }
+        } else {
+            Ok(())
         }
     }
 
     /// Previews a file in a file browser tab (local or plugin-backed).
-    pub fn preview_file(&mut self, entry: &FileEntry) {
+    pub fn preview_file(&mut self, entry: &FileEntry) -> Result<(), String> {
         if let TabKind::FileBrowser {
             fs,
             selected_preview,
@@ -260,11 +284,16 @@ impl WorkspaceTab {
                         body,
                     });
                     *last_error = None;
+                    Ok(())
                 }
                 Err(err) => {
-                    *last_error = Some(err.to_string());
+                    let msg = err.to_string();
+                    *last_error = Some(msg.clone());
+                    Err(msg)
                 }
             }
+        } else {
+            Ok(())
         }
     }
 
@@ -286,6 +315,43 @@ impl WorkspaceTab {
                     *probe_report = None;
                     *last_error = Some(err.to_string());
                 }
+            }
+        }
+    }
+}
+
+/// Computes a parent path respecting protocol semantics:
+/// - `LocalTerminal` uses OS-native `LocalFs::parent_path`.
+/// - Remote protocols (`Sftp`, `Smb`, `S3`) use POSIX `/` separators and preserve empty S3 roots.
+pub fn parent_path_for_protocol(
+    protocol: ProtocolKind,
+    current_path: &str,
+    root_path: &str,
+) -> Option<String> {
+    if protocol == ProtocolKind::LocalTerminal {
+        return LocalFs::parent_path(current_path);
+    }
+
+    let normalized = current_path.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let root_norm = root_path.replace('\\', "/");
+    let root_trimmed = root_norm.trim_end_matches('/');
+
+    if trimmed.is_empty() || trimmed == root_trimmed {
+        return None;
+    }
+
+    let has_leading_slash = normalized.starts_with('/');
+    match trimmed.rsplit_once('/') {
+        Some(("", _)) => Some("/".to_string()),
+        Some((parent, _)) => Some(parent.to_string()),
+        None => {
+            if has_leading_slash {
+                Some("/".to_string())
+            } else if root_trimmed.is_empty() {
+                Some(String::new())
+            } else {
+                Some(root_path.to_string())
             }
         }
     }

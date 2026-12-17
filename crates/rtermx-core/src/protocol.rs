@@ -307,14 +307,23 @@ impl ConnectionConfig {
             Self::Ssh(cfg) => {
                 validate_host(&cfg.host, "SSH")?;
                 validate_port(cfg.port, "SSH")?;
-                validate_non_empty(&cfg.username, "SSH username")?;
+                validate_ssh_username(&cfg.username, "SSH")?;
                 validate_ssh_auth(&cfg.auth)?;
-                if let Some(jump) = &cfg.jump_host
-                    && jump.trim().is_empty()
-                {
-                    return Err(CoreError::Validation(
-                        "SSH jump host cannot be blank when specified".into(),
-                    ));
+                if let Some(jump) = &cfg.jump_host {
+                    let trimmed = jump.trim();
+                    if trimmed.is_empty() {
+                        return Err(CoreError::Validation(
+                            "SSH jump host cannot be blank when specified".into(),
+                        ));
+                    }
+                    if trimmed.starts_with('-')
+                        || trimmed.contains(char::is_whitespace)
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(CoreError::Validation(format!(
+                            "SSH jump host '{trimmed}' contains invalid characters or leading '-'"
+                        )));
+                    }
                 }
                 if let Some(target) = &cfg.terminal_target {
                     target.validate()?;
@@ -324,7 +333,7 @@ impl ConnectionConfig {
             Self::Sftp(cfg) => {
                 validate_host(&cfg.host, "SFTP")?;
                 validate_port(cfg.port, "SFTP")?;
-                validate_non_empty(&cfg.username, "SFTP username")?;
+                validate_ssh_username(&cfg.username, "SFTP")?;
                 validate_ssh_auth(&cfg.auth)?;
                 if cfg.remote_path.trim().is_empty() {
                     return Err(CoreError::Validation(
@@ -337,9 +346,13 @@ impl ConnectionConfig {
                 validate_host(&cfg.host, "SMB")?;
                 validate_port(cfg.port, "SMB")?;
                 validate_non_empty(&cfg.share, "SMB share name")?;
-                if cfg.share.contains('/') || cfg.share.contains('\\') {
+                if cfg.share.contains('/')
+                    || cfg.share.contains('\\')
+                    || cfg.share.chars().any(char::is_control)
+                {
                     return Err(CoreError::Validation(
-                        "SMB share name must not contain path separators".into(),
+                        "SMB share name must not contain path separators or control characters"
+                            .into(),
                     ));
                 }
                 Ok(())
@@ -347,9 +360,12 @@ impl ConnectionConfig {
             Self::S3(cfg) => {
                 validate_non_empty(&cfg.bucket, "S3 bucket")?;
                 validate_non_empty(&cfg.region, "S3 region")?;
-                if cfg.bucket.contains('/') || cfg.bucket.contains(char::is_whitespace) {
+                if cfg.bucket.contains('/')
+                    || cfg.bucket.contains(char::is_whitespace)
+                    || cfg.bucket.chars().any(char::is_control)
+                {
                     return Err(CoreError::Validation(
-                        "S3 bucket name must not contain spaces or '/'".into(),
+                        "S3 bucket name must not contain spaces, control chars, or '/'".into(),
                     ));
                 }
                 if let Some(endpoint) = &cfg.endpoint {
@@ -359,20 +375,24 @@ impl ConnectionConfig {
                             "S3 endpoint cannot be blank when specified".into(),
                         ));
                     }
+                    if trimmed.contains(char::is_whitespace)
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(CoreError::Validation(
+                            "S3 endpoint must not contain whitespace or control characters".into(),
+                        ));
+                    }
                     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
                         return Err(CoreError::Validation(
                             "S3 endpoint must start with 'https://' or 'http://'".into(),
                         ));
                     }
-                    let rest = trimmed
-                        .strip_prefix("https://")
-                        .or_else(|| trimmed.strip_prefix("http://"))
-                        .unwrap_or("");
-                    if rest.split('/').next().unwrap_or("").is_empty() {
-                        return Err(CoreError::Validation(
-                            "S3 endpoint must include a host".into(),
-                        ));
-                    }
+                    let Some((host, _port)) = parse_http_host_port(trimmed) else {
+                        return Err(CoreError::Validation(format!(
+                            "S3 endpoint '{trimmed}' has an invalid host or port"
+                        )));
+                    };
+                    validate_host(&host, "S3 endpoint")?;
                 }
                 Ok(())
             }
@@ -571,7 +591,8 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
             )
         }
         ProtocolKind::Sftp => {
-            let (authority, path) = split_authority_and_path(rest);
+            let (base_part, _) = split_query(rest);
+            let (authority, path) = split_authority_and_path(base_part);
             let (user, host, port) = parse_authority(authority, 22)?;
             let username = user.unwrap_or_else(default_username);
             let remote_path = if path.is_empty() {
@@ -592,7 +613,8 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
             )
         }
         ProtocolKind::Smb => {
-            let (authority, path) = split_authority_and_path(rest);
+            let (base_part, _) = split_query(rest);
+            let (authority, path) = split_authority_and_path(base_part);
             let (user, host, port) = parse_authority(authority, 445)?;
             let trimmed_path = path.trim_start_matches('/');
             let (share, sub_path) = match trimmed_path.split_once('/') {
@@ -688,9 +710,35 @@ fn validate_host(host: &str, proto: &str) -> Result<(), CoreError> {
             "{proto} host cannot be empty"
         )));
     }
-    if trimmed.contains(char::is_whitespace) || trimmed.contains('/') {
+    if trimmed.starts_with('-') {
+        return Err(CoreError::Validation(format!(
+            "{proto} host '{trimmed}' cannot start with '-'"
+        )));
+    }
+    if trimmed.contains(char::is_whitespace)
+        || trimmed.contains('/')
+        || trimmed.chars().any(char::is_control)
+    {
         return Err(CoreError::Validation(format!(
             "{proto} host '{trimmed}' contains invalid characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ssh_username(username: &str, proto: &str) -> Result<(), CoreError> {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "{proto} username cannot be empty"
+        )));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(CoreError::Validation(format!(
+            "{proto} username '{trimmed}' contains invalid characters or leading '-'"
         )));
     }
     Ok(())
@@ -961,6 +1009,11 @@ mod tests {
         assert!(parse_quick_uri("ssh://::1").is_err());
         assert!(parse_quick_uri("ssh://fe80::1").is_err());
         assert!(parse_quick_uri("s3://bucket?endpoint=ftp://invalid").is_err());
+        assert!(parse_quick_uri("s3://bucket?endpoint=https://minio:99999").is_err());
+        assert!(parse_quick_uri("s3://bucket?endpoint=https://:9000").is_err());
+        assert!(parse_quick_uri("ssh://-oProxyCommand=id@example.com").is_err());
+        assert!(parse_quick_uri("ssh://alice@-oProxyCommand=id").is_err());
+        assert!(parse_quick_uri("local:///tmp?terminal=../evil").is_err());
     }
 
     #[test]
@@ -972,6 +1025,23 @@ mod tests {
             ..SshConfig::default()
         });
         assert!(bad_ssh.validate().is_err());
+
+        let ssh_flag_injection = ConnectionConfig::Ssh(SshConfig {
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "-oProxyCommand=evil".into(),
+            ..SshConfig::default()
+        });
+        assert!(ssh_flag_injection.validate().is_err());
+
+        let ssh_bad_jump = ConnectionConfig::Ssh(SshConfig {
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "ops".into(),
+            jump_host: Some("-oProxyCommand=evil".into()),
+            ..SshConfig::default()
+        });
+        assert!(ssh_bad_jump.validate().is_err());
 
         let bad_smb = ConnectionConfig::Smb(SmbConfig {
             host: "nas".into(),
@@ -988,6 +1058,22 @@ mod tests {
             ..S3Config::default()
         });
         assert!(bad_s3.validate().is_err());
+
+        let bad_s3_port = ConnectionConfig::S3(S3Config {
+            endpoint: Some("https://minio.local:99999".into()),
+            region: "us-east-1".into(),
+            bucket: "my-bucket".into(),
+            ..S3Config::default()
+        });
+        assert!(bad_s3_port.validate().is_err());
+
+        let bad_s3_no_host = ConnectionConfig::S3(S3Config {
+            endpoint: Some("https://:9000".into()),
+            region: "us-east-1".into(),
+            bucket: "my-bucket".into(),
+            ..S3Config::default()
+        });
+        assert!(bad_s3_no_host.validate().is_err());
 
         let bad_key = ConnectionConfig::Sftp(SftpConfig {
             host: "host".into(),

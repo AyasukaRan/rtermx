@@ -32,6 +32,7 @@ pub enum PluginInstallStatus {
     InstalledDisabled,
     IncompatibleApi { found: u32, expected: u32 },
     ChecksumMismatch { expected: String, actual: String },
+    UnsafePath(String),
     MissingEntrypoint,
 }
 
@@ -53,6 +54,7 @@ impl PluginInstallStatus {
                 format!("Incompatible API v{found} (need v{expected})")
             }
             Self::ChecksumMismatch { .. } => "Checksum Mismatch".to_string(),
+            Self::UnsafePath(_) => "Unsafe Path".to_string(),
             Self::MissingEntrypoint => "Missing Binary".to_string(),
         }
     }
@@ -161,6 +163,23 @@ impl PluginManager {
         self.catalog = catalog;
     }
 
+    /// Downloads, parses (TOML or JSON), validates, and activates a remote or local plugin catalog
+    /// (`https://...` or `file://...`) so plugins can be installed on demand from updated registries.
+    pub fn refresh_catalog_from_url(
+        &mut self,
+        url: &str,
+        downloader: &dyn PluginDownloader,
+    ) -> Result<usize, PluginError> {
+        let bytes = downloader.download(url)?;
+        let raw = String::from_utf8(bytes).map_err(|err| {
+            PluginError::InvalidManifest(format!("catalog payload is not valid UTF-8: {err}"))
+        })?;
+        let catalog = PluginCatalog::parse_str(&raw)?;
+        let count = catalog.plugins.len();
+        self.catalog = catalog;
+        Ok(count)
+    }
+
     /// Rescans `plugins_dir`, validating every `plugin.toml` manifest and verifying every
     /// installed binary's SHA-256 digest on disk.
     pub fn scan(&mut self) -> Result<(), PluginError> {
@@ -198,6 +217,11 @@ impl PluginManager {
             if manifest.validate().is_err() {
                 continue;
             }
+            // Enforce strict directory-name == manifest.id binding to prevent plugin ID shadowing
+            // or uninstalling an unrelated directory.
+            if dir.file_name().and_then(|n| n.to_str()) != Some(manifest.id.as_str()) {
+                continue;
+            }
             let Ok(entrypoint_path) = manifest.resolve_entrypoint(&dir) else {
                 continue;
             };
@@ -206,7 +230,7 @@ impl PluginManager {
                 .get(&manifest.id)
                 .copied()
                 .unwrap_or(true);
-            let status = evaluate_installed_status(&manifest, &entrypoint_path, enabled);
+            let status = evaluate_installed_status(&manifest, &dir, &entrypoint_path, enabled);
             self.installed.insert(
                 manifest.id.clone(),
                 InstalledPlugin {
@@ -324,22 +348,39 @@ impl PluginManager {
     }
 
     /// Installs a plugin from a local directory containing `plugin.toml` and its declared binary,
-    /// verifying manifest safety, API compatibility, and SHA-256 digest before installing.
+    /// verifying manifest safety, symlink containment, API compatibility, and SHA-256 digest
+    /// before installing.
     pub fn install_from_local_dir(
         &mut self,
         source_dir: impl AsRef<Path>,
     ) -> Result<InstalledPlugin, PluginError> {
         let source_dir = source_dir.as_ref();
-        let manifest_path = source_dir.join("plugin.toml");
+        let canon_src = fs::canonicalize(source_dir).map_err(|source| PluginError::Io {
+            path: source_dir.to_path_buf(),
+            source,
+        })?;
+        let manifest_path = canon_src.join("plugin.toml");
         let raw = fs::read_to_string(&manifest_path).map_err(|source| PluginError::Io {
             path: manifest_path.clone(),
             source,
         })?;
         let manifest: PluginManifest = toml::from_str(&raw)?;
         manifest.validate()?;
-        let source_bin = manifest.resolve_entrypoint(source_dir)?;
-        let bytes = fs::read(&source_bin).map_err(|source| PluginError::Io {
-            path: source_bin,
+        let source_bin = manifest.resolve_entrypoint(&canon_src)?;
+        let canon_bin = fs::canonicalize(&source_bin).map_err(|source| PluginError::Io {
+            path: source_bin.clone(),
+            source,
+        })?;
+        if !canon_bin.starts_with(&canon_src) {
+            return Err(PluginError::UnsafePath(format!(
+                "local plugin '{}' entrypoint '{}' escapes source directory '{}'",
+                manifest.id,
+                canon_bin.display(),
+                canon_src.display()
+            )));
+        }
+        let bytes = fs::read(&canon_bin).map_err(|source| PluginError::Io {
+            path: canon_bin,
             source,
         })?;
         self.install_raw_plugin(manifest, &bytes)
@@ -372,6 +413,15 @@ impl PluginManager {
 
         let install_dir = self.plugins_dir.join(&manifest.id);
         let entrypoint_path = manifest.resolve_entrypoint(&install_dir)?;
+
+        // Clean up any stale previous entrypoint if upgrading to a different relative path.
+        if let Some(prev) = self.installed.get(&manifest.id)
+            && prev.entrypoint_path != entrypoint_path
+            && prev.entrypoint_path.exists()
+        {
+            let _ = fs::remove_file(&prev.entrypoint_path);
+        }
+
         if let Some(parent) = entrypoint_path.parent() {
             fs::create_dir_all(parent).map_err(|source| PluginError::Io {
                 path: parent.to_path_buf(),
@@ -409,9 +459,26 @@ impl PluginManager {
 
         let manifest_path = install_dir.join("plugin.toml");
         let manifest_toml = toml::to_string_pretty(&manifest)?;
-        fs::write(&manifest_path, manifest_toml).map_err(|source| PluginError::Io {
-            path: manifest_path,
+        let manifest_seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_manifest = install_dir.join(format!(
+            ".plugin.toml.tmp-{}-{manifest_seq}",
+            std::process::id()
+        ));
+        fs::write(&tmp_manifest, manifest_toml).map_err(|source| PluginError::Io {
+            path: tmp_manifest.clone(),
             source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_manifest, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_manifest, &manifest_path).map_err(|source| {
+            let _ = fs::remove_file(&tmp_manifest);
+            PluginError::Io {
+                path: manifest_path,
+                source,
+            }
         })?;
 
         self.enabled_flags.insert(manifest.id.clone(), true);
@@ -430,15 +497,64 @@ impl PluginManager {
     }
 
     /// Enables or disables an installed plugin and persists the change.
+    ///
+    /// Enabling refuses to activate a plugin whose binary is missing, tampered, API-incompatible,
+    /// or escapes its install directory via symlink.
     pub fn set_enabled(&mut self, plugin_id: &str, enabled: bool) -> Result<(), PluginError> {
         validate_plugin_id(plugin_id)?;
         let plugin = self
             .installed
             .get_mut(plugin_id)
             .ok_or_else(|| PluginError::NotFound(plugin_id.to_string()))?;
+
+        let status = evaluate_installed_status(
+            &plugin.manifest,
+            &plugin.install_dir,
+            &plugin.entrypoint_path,
+            enabled,
+        );
+        if enabled {
+            match &status {
+                PluginInstallStatus::InstalledEnabled => {}
+                PluginInstallStatus::IncompatibleApi { found, expected } => {
+                    plugin.status = status.clone();
+                    return Err(PluginError::IncompatibleApi {
+                        plugin_id: plugin.manifest.id.clone(),
+                        found: *found,
+                        expected: *expected,
+                    });
+                }
+                PluginInstallStatus::ChecksumMismatch { expected, actual } => {
+                    let err = PluginError::ChecksumMismatch {
+                        plugin_id: plugin.manifest.id.clone(),
+                        expected: expected.clone(),
+                        actual: actual.clone(),
+                    };
+                    plugin.status = status;
+                    return Err(err);
+                }
+                PluginInstallStatus::UnsafePath(detail) => {
+                    let err = PluginError::UnsafePath(detail.clone());
+                    plugin.status = status;
+                    return Err(err);
+                }
+                PluginInstallStatus::MissingEntrypoint => {
+                    let path = plugin.entrypoint_path.clone();
+                    plugin.status = status;
+                    return Err(PluginError::Io {
+                        path,
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "plugin entrypoint binary is missing",
+                        ),
+                    });
+                }
+                PluginInstallStatus::NotInstalled | PluginInstallStatus::InstalledDisabled => {}
+            }
+        }
+
         plugin.enabled = enabled;
-        plugin.status =
-            evaluate_installed_status(&plugin.manifest, &plugin.entrypoint_path, enabled);
+        plugin.status = status;
         self.enabled_flags.insert(plugin_id.to_string(), enabled);
         self.save_state()
     }
@@ -460,13 +576,17 @@ impl PluginManager {
         self.save_state()
     }
 
-    /// Re-verifies an installed plugin's entrypoint existence, canonical path containment
-    /// (preventing symlink escapes), API version, and SHA-256 digest right before spawning it.
+    /// Re-verifies an installed plugin's activation state, entrypoint existence, canonical path
+    /// containment (preventing symlink escapes), API version, and SHA-256 digest right before
+    /// spawning it.
     pub fn verify_before_spawn(&self, plugin_id: &str) -> Result<InstalledPlugin, PluginError> {
         let plugin = self
             .installed
             .get(plugin_id)
             .ok_or_else(|| PluginError::NotFound(plugin_id.to_string()))?;
+        if !plugin.enabled {
+            return Err(PluginError::Disabled(plugin.manifest.id.clone()));
+        }
         if !plugin.manifest.is_api_compatible() {
             return Err(PluginError::IncompatibleApi {
                 plugin_id: plugin.manifest.id.clone(),
@@ -500,7 +620,10 @@ impl PluginManager {
                 actual,
             });
         }
-        Ok(plugin.clone())
+        let mut verified = plugin.clone();
+        verified.install_dir = canon_dir;
+        verified.entrypoint_path = canon_entry;
+        Ok(verified)
     }
 
     fn load_state(&mut self) -> Result<(), PluginError> {
@@ -556,6 +679,7 @@ impl PluginManager {
 
 fn evaluate_installed_status(
     manifest: &PluginManifest,
+    install_dir: &Path,
     entrypoint_path: &Path,
     enabled: bool,
 ) -> PluginInstallStatus {
@@ -568,7 +692,20 @@ fn evaluate_installed_status(
     if !entrypoint_path.is_file() {
         return PluginInstallStatus::MissingEntrypoint;
     }
-    match compute_file_sha256_hex(entrypoint_path) {
+    let Ok(canon_dir) = fs::canonicalize(install_dir) else {
+        return PluginInstallStatus::MissingEntrypoint;
+    };
+    let Ok(canon_entry) = fs::canonicalize(entrypoint_path) else {
+        return PluginInstallStatus::MissingEntrypoint;
+    };
+    if !canon_entry.starts_with(&canon_dir) {
+        return PluginInstallStatus::UnsafePath(format!(
+            "entrypoint '{}' escapes install directory '{}'",
+            canon_entry.display(),
+            canon_dir.display()
+        ));
+    }
+    match compute_file_sha256_hex(&canon_entry) {
         Ok(actual) if actual == manifest.checksum_sha256 => {
             if enabled {
                 PluginInstallStatus::InstalledEnabled

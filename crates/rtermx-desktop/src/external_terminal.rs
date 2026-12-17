@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 
 use rtermx_core::{
     ConnectionConfig, ConnectionProfile, ExternalTerminalProfile, LaunchSpec, ProtocolError,
@@ -36,10 +37,7 @@ impl TerminalLauncher for SystemTerminalLauncher {
         }
 
         let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        cmd.args(&spec.args);
         if let Some(dir) = &spec.working_dir {
             cmd.current_dir(dir);
         }
@@ -47,17 +45,56 @@ impl TerminalLauncher for SystemTerminalLauncher {
             cmd.env(k, v);
         }
 
-        cmd.spawn().map_err(|err| {
+        // macOS `open` is a fast, non-blocking launcher utility that exits immediately with a
+        // non-zero status + stderr message if the target app bundle is missing or invalid.
+        let is_macos_open =
+            cfg!(target_os = "macos") && matches!(spec.program.as_str(), "open" | "/usr/bin/open");
+        if is_macos_open {
+            cmd.stdin(Stdio::null());
+            let output = cmd.output().map_err(|err| {
+                ProtocolError::Io(format!(
+                    "failed to execute macOS open for '{}': {err}",
+                    spec.display_command()
+                ))
+            })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("exited with {}", output.status)
+                } else {
+                    stderr
+                };
+                return Err(ProtocolError::Io(format!(
+                    "failed to launch external terminal '{}': {detail}",
+                    spec.display_command()
+                )));
+            }
+            return Ok(());
+        }
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().map_err(|err| {
             ProtocolError::Io(format!(
                 "failed to launch external terminal '{}': {err}",
                 spec.display_command()
             ))
         })?;
+        // Reap the detached GUI terminal process in a lightweight background thread to prevent
+        // zombie processes from accumulating while rtermx stays open.
+        let _ = thread::Builder::new()
+            .name("rtermx-term-reaper".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
         Ok(())
     }
 }
 
-/// Builds the launch specification for a Local Terminal or SSH profile and invokes `launcher`.
+/// Builds the launch specification for a Local Terminal or SSH profile, resolves macOS `.app`
+/// bundle executables when the CLI binary isn't on `$PATH`, and invokes `launcher`.
 pub fn launch_profile_in_terminal(
     profile: &ConnectionProfile,
     terminal: &ExternalTerminalProfile,
@@ -67,13 +104,16 @@ pub fn launch_profile_in_terminal(
         .validate()
         .map_err(|err| ProtocolError::InvalidConfig(err.to_string()))?;
 
+    let effective_terminal = resolve_terminal_for_launch(terminal);
     let spec = match &profile.config {
         ConnectionConfig::LocalTerminal(cfg) => {
-            build_local_launch_spec(terminal, cfg, Some(&profile.name))
+            build_local_launch_spec(&effective_terminal, cfg, Some(&profile.name))
                 .map_err(|err| ProtocolError::InvalidConfig(err.to_string()))?
         }
-        ConnectionConfig::Ssh(cfg) => build_ssh_launch_spec(terminal, cfg, Some(&profile.name))
-            .map_err(|err| ProtocolError::InvalidConfig(err.to_string()))?,
+        ConnectionConfig::Ssh(cfg) => {
+            build_ssh_launch_spec(&effective_terminal, cfg, Some(&profile.name))
+                .map_err(|err| ProtocolError::InvalidConfig(err.to_string()))?
+        }
         other => {
             return Err(ProtocolError::InvalidConfig(format!(
                 "{} profiles cannot be launched in an external terminal",
@@ -84,6 +124,31 @@ pub fn launch_profile_in_terminal(
 
     launcher.launch(&spec)?;
     Ok(spec)
+}
+
+fn resolve_terminal_for_launch(terminal: &ExternalTerminalProfile) -> ExternalTerminalProfile {
+    let mut resolved = terminal.clone();
+    let program = terminal.program.trim();
+    if program.is_empty()
+        || (cfg!(target_os = "macos") && matches!(program, "open" | "/usr/bin/open"))
+    {
+        return resolved;
+    }
+
+    let as_path = Path::new(program);
+    if as_path.is_absolute() || program.contains('/') || program.contains('\\') {
+        return resolved;
+    }
+    if find_in_path(program).is_some() {
+        return resolved;
+    }
+    if let Some(bundle) = &terminal.app_bundle
+        && let Some(bundle_path) = find_macos_app_bundle(bundle)
+        && let Some(bin_path) = resolve_macos_bundle_executable(&bundle_path, program)
+    {
+        resolved.program = bin_path.display().to_string();
+    }
+    resolved
 }
 
 /// Probes every provided [`ExternalTerminalProfile`] against macOS `.app` bundles and `$PATH`.
@@ -104,28 +169,69 @@ pub fn detect_installed_terminals(profiles: &[ExternalTerminalProfile]) -> Vec<D
 }
 
 fn probe_terminal_location(profile: &ExternalTerminalProfile) -> Option<PathBuf> {
-    // 1. On macOS, if an app bundle is declared (e.g. Ghostty.app), check standard Applications dirs.
-    if let Some(bundle) = &profile.app_bundle
-        && let Some(found) = find_macos_app_bundle(bundle)
-    {
-        return Some(found);
+    let program = profile.program.trim();
+    let uses_macos_open = cfg!(target_os = "macos") && matches!(program, "open" | "/usr/bin/open");
+
+    // 1. For macOS `open`-launched apps (Ghostty, iTerm2, Apple Terminal), check `.app` bundle.
+    if uses_macos_open {
+        return profile
+            .app_bundle
+            .as_deref()
+            .and_then(find_macos_app_bundle);
     }
 
-    // 2. If `program` is not the generic macOS `open` launcher, check direct path or `$PATH`.
-    let program = profile.program.trim();
-    if program.is_empty() || (cfg!(target_os = "macos") && program == "open") {
+    if program.is_empty() {
         return None;
     }
 
+    // 2. Direct path or `$PATH` lookup.
     let as_path = Path::new(program);
     if as_path.is_absolute() || program.contains('/') || program.contains('\\') {
         return as_path.exists().then(|| as_path.to_path_buf());
     }
+    if let Some(in_path) = find_in_path(program) {
+        return Some(in_path);
+    }
 
-    find_in_path(program)
+    // 3. On macOS, check inside the declared `.app` bundle (`Contents/MacOS/<program>`) so
+    //    terminals like WezTerm, Alacritty, and Kitty work even without `$PATH` symlinks.
+    if let Some(bundle) = &profile.app_bundle
+        && let Some(bundle_path) = find_macos_app_bundle(bundle)
+    {
+        return resolve_macos_bundle_executable(&bundle_path, program);
+    }
+    None
+}
+
+/// Resolves the executable binary inside a macOS `.app` bundle (`<bundle>/Contents/MacOS/<program>`).
+pub(crate) fn resolve_macos_bundle_executable(
+    bundle_path: &Path,
+    program: &str,
+) -> Option<PathBuf> {
+    let macos_dir = bundle_path.join("Contents").join("MacOS");
+    let direct = macos_dir.join(program);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let needle = program.to_ascii_lowercase();
+    std::fs::read_dir(&macos_dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase() == needle)
+        })
 }
 
 fn find_macos_app_bundle(bundle_name: &str) -> Option<PathBuf> {
+    let direct = PathBuf::from(bundle_name);
+    if direct.is_absolute() && direct.exists() {
+        return Some(direct);
+    }
     let mut candidates = vec![
         PathBuf::from("/Applications").join(bundle_name),
         PathBuf::from("/System/Applications").join(bundle_name),

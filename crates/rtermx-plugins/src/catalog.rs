@@ -3,7 +3,10 @@ use std::collections::BTreeMap;
 use rtermx_core::ProtocolKind;
 use serde::{Deserialize, Serialize};
 
-use crate::{PLUGIN_API_VERSION, PluginCapability, PluginManifest};
+use crate::{
+    PLUGIN_API_VERSION, PluginCapability, PluginError, PluginManifest, validate_plugin_id,
+    validate_safe_relative_path, validate_sha256_hex,
+};
 
 /// Downloadable binary artifact for a specific target platform triple.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +84,70 @@ impl PluginCatalog {
         self.plugins
             .iter()
             .find(|p| p.protocols.contains(&protocol))
+    }
+
+    /// Parses and validates a plugin catalog from TOML or JSON text.
+    pub fn parse_str(raw: &str) -> Result<Self, PluginError> {
+        let trimmed = raw.trim();
+        let catalog: Self = if trimmed.starts_with('{') {
+            serde_json::from_str(trimmed)?
+        } else {
+            toml::from_str(trimmed)?
+        };
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
+    /// Serializes this catalog as validated pretty-printed TOML.
+    pub fn to_toml_string(&self) -> Result<String, PluginError> {
+        self.validate()?;
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Validates all plugin catalog entries, artifact URL schemes, relative entrypoints,
+    /// and SHA-256 digests.
+    pub fn validate(&self) -> Result<(), PluginError> {
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for entry in &self.plugins {
+            validate_plugin_id(&entry.id)?;
+            if !seen_ids.insert(entry.id.as_str()) {
+                return Err(PluginError::InvalidManifest(format!(
+                    "duplicate plugin id '{}' in catalog",
+                    entry.id
+                )));
+            }
+            if entry.name.trim().is_empty() || entry.version.trim().is_empty() {
+                return Err(PluginError::InvalidManifest(format!(
+                    "catalog entry '{}' must have non-empty name and version",
+                    entry.id
+                )));
+            }
+            if entry.protocols.is_empty() || entry.capabilities.is_empty() {
+                return Err(PluginError::InvalidManifest(format!(
+                    "catalog entry '{}' must declare at least one protocol and capability",
+                    entry.id
+                )));
+            }
+            for (target, artifact) in &entry.artifacts {
+                if target.trim().is_empty() {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "catalog entry '{}' has blank target triple",
+                        entry.id
+                    )));
+                }
+                let url = artifact.url.trim();
+                if !(url.starts_with("https://") || url.starts_with("file://")) {
+                    return Err(PluginError::DownloadFailed {
+                        url: artifact.url.clone(),
+                        detail: "catalog artifact URL must start with 'https://' or 'file://'"
+                            .into(),
+                    });
+                }
+                validate_safe_relative_path(&artifact.entrypoint)?;
+                validate_sha256_hex(&artifact.sha256)?;
+            }
+        }
+        Ok(())
     }
 }
 

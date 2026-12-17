@@ -12,11 +12,11 @@
 | 模块 / 协议 | 交付模式 | 当前状态 | 说明 |
 | --- | --- | --- | --- |
 | **GPUI 桌面工作台** | 核心内置 | ✅ 已可用 | 深浅主题切换、侧边栏过滤与搜索、多标签页工作区、Quick URI、新建连接弹窗与无头 `#[gpui::test]` 自动化测试 |
-| **Local Terminal（内置）** | 核心内置 | ✅ 已可用 | `portable-pty` + 纯 Rust `vt100` 引擎（通过 `TerminalEmulator` trait 预留 `libghostty-vt` 接入点），支持终端视口直接键盘输入、命令条、Ctrl+C、清屏与重启 |
+| **Local Terminal（内置）** | 核心内置 | ✅ 已可用 | `portable-pty` + 纯 Rust `vt100` 引擎（通过 `TerminalEmulator` trait 预留 `libghostty-vt` 接入点），支持终端视口直接键盘输入、光标渲染、窗口自适应 PTY 缩放、命令条、Ctrl+C、清屏与重启 |
 | **自定义终端（Ghostty 等）** | 核心内置 | ✅ 已可用 | 内置跨平台预设（Ghostty / WezTerm / Alacritty / Kitty / iTerm2 / macOS Terminal / Windows Terminal / Foot / Konsole / GNOME Terminal）、本地自动探测、全局默认与单配置覆盖、自定义终端配置持久化（`settings.toml`） |
 | **Local Files** | 核心内置 | ✅ 已可用 | 基于统一 `RemoteFs` trait 的本地文件浏览器，支持目录导航与 UTF-8 预览 |
 | **SSH** | 核心协议 | ✅ 外部终端已可用 / 🚧 内置规划中 | 已支持配置校验、Quick URI（支持 `?terminal=ghostty`）、TCP 探测与一键交接至 Ghostty/自定义终端；内置 `russh` 会话下一步接入 |
-| **SFTP (`rtermx-plugin-sftp`)** | 按需插件 | ✅ 插件框架已就绪 | 通过 `PluginManager` + `ProcessRemoteFs` 按需下载、校验 SHA-256 并动态加载，加载后直接复用统一文件浏览器 |
+| **SFTP (`rtermx-plugin-sftp`)** | 按需插件 | ✅ 插件框架已就绪 | 通过 `PluginManager` + `ProcessRemoteFs` 支持远程/本地 `catalog.toml`/`catalog.json` 按需下载、校验 SHA-256 并动态加载，加载后直接原地切换统一文件浏览器 |
 | **SMB (`rtermx-plugin-smb`)** | 按需插件 | ✅ 插件框架已就绪 | 通过统一插件协议按需安装与加载，本体保持轻量 |
 | **S3 (`rtermx-plugin-s3`)** | 按需插件 | ✅ 插件框架已就绪 | 支持 AWS S3 / MinIO / R2 / OSS 配置模型与按需插件加载（含真实独立插件二进制端到端集成测试） |
 
