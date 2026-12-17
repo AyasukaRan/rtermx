@@ -22,6 +22,7 @@ use rtermx_desktop::{
 use rtermx_plugins::{PluginDownloader, PluginInstallStatus, PluginManager, current_target_triple};
 use rtermx_protocols::{BackendStatus, LocalFs, ProtocolRegistry, describe_protocol_with_plugins};
 use rtermx_terminal::WakeCallback;
+use unicode_width::UnicodeWidthChar;
 
 use crate::form::{ConnectionDraft, CustomTerminalDraft};
 use crate::session_tab::{TabKind, WorkspaceTab, format_bytes};
@@ -102,6 +103,7 @@ pub struct RtermxApp {
     focus_handle: FocusHandle,
     focused_target: FocusedTarget,
     pty_dirty: Arc<AtomicBool>,
+    resolved_terminal_font: String,
     status_message: String,
 }
 
@@ -120,6 +122,11 @@ impl RtermxApp {
         let detected_terminals = detect_installed_terminals(&settings.settings().all_terminals());
         let pty_dirty = Arc::new(AtomicBool::new(false));
         let focus_handle = cx.focus_handle();
+        let available_fonts = cx.text_system().all_font_names();
+        let resolved_terminal_font = resolve_terminal_font_family(
+            &settings.settings().embedded_font_family,
+            &available_fonts,
+        );
 
         // Background repaint pump for live PTY output (~60fps check, notifies ONLY when dirty).
         let dirty_flag = Arc::clone(&pty_dirty);
@@ -162,6 +169,7 @@ impl RtermxApp {
             focus_handle,
             focused_target: FocusedTarget::None,
             pty_dirty,
+            resolved_terminal_font,
             status_message:
                 "Ready — GPUI desktop workspace | Custom Terminals (Ghostty) | On-Demand Plugins (SFTP/SMB/S3)"
                     .to_string(),
@@ -1321,6 +1329,7 @@ impl RtermxApp {
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .px(px(12.0))
@@ -1533,6 +1542,8 @@ impl RtermxApp {
                 actions = actions.child(div().flex_1()).child(
                     div()
                         .id(SharedString::from(format!("del-{}", profile.id)))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(5.0))
@@ -1566,6 +1577,9 @@ impl RtermxApp {
                                 .child(badge(profile.kind().short_label(), badge_bg, badge_fg))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_x_hidden()
                                         .text_sm()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
@@ -1574,6 +1588,8 @@ impl RtermxApp {
                         )
                         .child(
                             div()
+                                .min_w(px(0.0))
+                                .overflow_x_hidden()
                                 .text_xs()
                                 .text_color(palette.text_muted)
                                 .child(profile.endpoint_summary()),
@@ -1630,6 +1646,7 @@ impl RtermxApp {
         let mut strip = div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(6.0))
             .px(px(10.0))
@@ -1650,6 +1667,8 @@ impl RtermxApp {
                 let is_active = self.active_tab == Some(idx);
                 strip = strip.child(
                     div()
+                        .flex_shrink_0()
+                        .max_w(px(230.0))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1671,6 +1690,10 @@ impl RtermxApp {
                         .child(
                             div()
                                 .id(SharedString::from(format!("tab-select-{}", tab.id)))
+                                .min_w(px(0.0))
+                                .max_w(px(195.0))
+                                .overflow_x_hidden()
+                                .whitespace_nowrap()
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_tab(idx);
@@ -1682,6 +1705,7 @@ impl RtermxApp {
                         .child(
                             div()
                                 .id(SharedString::from(format!("tab-close-{}", tab.id)))
+                                .flex_shrink_0()
                                 .px(px(4.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1856,6 +1880,7 @@ impl RtermxApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.0))
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -1957,9 +1982,12 @@ impl RtermxApp {
         let handoff_cfg = config.clone();
         let handoff_title = tab.title.clone();
 
-        let mut header = div()
+        let header_info = div()
+            .flex_1()
+            .min_w(px(0.0))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .child(badge("LOCAL PTY", palette.success_soft, palette.success))
@@ -1983,8 +2011,15 @@ impl RtermxApp {
                     palette.danger_soft,
                     palette.danger,
                 )
-            })
-            .child(div().flex_1());
+            });
+
+        let mut header_actions = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
 
         if let Some(term_id) = ext_id {
             let label = self
@@ -1993,7 +2028,7 @@ impl RtermxApp {
                 .find_terminal(&term_id)
                 .map(|t| format!("Open in {}", t.name))
                 .unwrap_or_else(|| "Open External".to_string());
-            header = header.child(action_button(
+            header_actions = header_actions.child(action_button(
                 "term-handoff-ext",
                 label,
                 false,
@@ -2010,7 +2045,7 @@ impl RtermxApp {
             ));
         }
 
-        header = header
+        header_actions = header_actions
             .child(action_button(
                 "term-ctrl-c",
                 "Ctrl+C",
@@ -2055,11 +2090,22 @@ impl RtermxApp {
                 }),
             ));
 
+        let header = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(header_info)
+            .child(header_actions);
+
         let mut viewport = div()
             .id("terminal-viewport")
             .debug_selector(|| "terminal-viewport".to_string())
             .flex_1()
             .min_h(px(0.0))
+            .overflow_x_hidden()
             .overflow_y_scroll()
             .p(px(12.0))
             .rounded(px(6.0))
@@ -2073,7 +2119,7 @@ impl RtermxApp {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .font_family(self.settings.settings().embedded_font_family.clone())
+            .font_family(self.resolved_terminal_font.clone())
             .text_size(px(self.settings.settings().embedded_font_size))
             .text_color(palette.text_terminal)
             .on_mouse_down(
@@ -2087,11 +2133,8 @@ impl RtermxApp {
 
         for (row_idx, line) in snap.lines[..visible_end].iter().enumerate() {
             if is_term_focused && snap.alive && row_idx == snap.cursor_row as usize {
-                let chars: Vec<char> = line.chars().collect();
-                let col = snap.cursor_col as usize;
-                let before: String = chars.iter().take(col).collect();
-                let cursor_ch = chars.get(col).copied().unwrap_or(' ').to_string();
-                let after: String = chars.iter().skip(col.saturating_add(1)).collect();
+                let (before, cursor_ch, after) =
+                    split_line_at_display_col(line, snap.cursor_col as usize);
                 let mut row_div = div().flex().flex_row().whitespace_nowrap();
                 if !before.is_empty() {
                     row_div = row_div.child(before);
@@ -2256,6 +2299,8 @@ impl RtermxApp {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_x_hidden()
                                 .text_sm()
                                 .text_color(palette.text_primary)
                                 .child(label),
@@ -2294,6 +2339,8 @@ impl RtermxApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_x_hidden()
                             .text_xs()
                             .text_color(palette.text_secondary)
                             .child(current_path.clone()),
@@ -2359,9 +2406,15 @@ impl RtermxApp {
                         div()
                             .flex()
                             .flex_row()
+                            .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_x_hidden()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
@@ -2369,6 +2422,8 @@ impl RtermxApp {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(palette.text_muted)
                                     .child(format_bytes(preview.size)),
@@ -2409,20 +2464,13 @@ impl RtermxApp {
         let ext_id = self.external_terminal_id_for_profile(profile);
         let profile_for_ext = profile.clone();
 
-        let mut header = div()
+        let mut header_actions = div()
+            .flex_shrink_0()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .gap(px(8.0))
-            .child(badge(profile.kind().short_label(), p_bg, p_fg))
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(palette.text_primary)
-                    .child(profile.name.clone()),
-            )
-            .child(div().flex_1());
+            .gap(px(8.0));
 
         if profile.kind() == ProtocolKind::Ssh
             && let Some(term_id) = ext_id
@@ -2433,7 +2481,7 @@ impl RtermxApp {
                 .find_terminal(&term_id)
                 .map(|t| format!("Launch SSH in {}", t.name))
                 .unwrap_or_else(|| "Launch SSH External".to_string());
-            header = header.child(action_button(
+            header_actions = header_actions.child(action_button(
                 "remote-launch-ssh-ext",
                 label,
                 true,
@@ -2445,7 +2493,7 @@ impl RtermxApp {
             ));
         }
 
-        header = header.child(action_button(
+        header_actions = header_actions.child(action_button(
             "remote-probe",
             "Probe Endpoint",
             false,
@@ -2455,6 +2503,24 @@ impl RtermxApp {
                 cx.notify();
             }),
         ));
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(badge(profile.kind().short_label(), p_bg, p_fg))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(140.0))
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(palette.text_primary)
+                    .child(profile.name.clone()),
+            )
+            .child(header_actions);
 
         let mut body = div()
             .id("remote-profile-scroll")
@@ -2611,6 +2677,7 @@ impl RtermxApp {
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
@@ -2678,33 +2745,35 @@ impl RtermxApp {
                 )
             };
 
-            let mut row_actions =
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(action_button(
-                        SharedString::from(format!("term-default-{}", term.id)),
-                        if is_default {
-                            "Default ✓"
-                        } else {
-                            "Set Default"
-                        },
-                        is_default,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            this.set_default_terminal(TerminalTarget::external(
-                                term_id_default.clone(),
-                            ));
-                            cx.notify();
-                        }),
-                    ));
+            let mut row_actions = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(action_button(
+                    SharedString::from(format!("term-default-{}", term.id)),
+                    if is_default {
+                        "Default ✓"
+                    } else {
+                        "Set Default"
+                    },
+                    is_default,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_default_terminal(TerminalTarget::external(
+                            term_id_default.clone(),
+                        ));
+                        cx.notify();
+                    }),
+                ));
 
             if !term.builtin {
                 row_actions = row_actions.child(
                     div()
                         .id(SharedString::from(format!("term-del-{}", term.id)))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(5.0))
@@ -2740,24 +2809,35 @@ impl RtermxApp {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(badge(
-                                if term.builtin { "PRESET" } else { "CUSTOM" },
-                                palette.neutral_soft,
-                                palette.text_secondary,
-                            ))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child(format!("{} ({})", term.name, term.id)),
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(badge(
+                                        if term.builtin { "PRESET" } else { "CUSTOM" },
+                                        palette.neutral_soft,
+                                        palette.text_secondary,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(format!("{} ({})", term.name, term.id)),
+                                    )
+                                    .child(badge(det_label, det_bg, det_fg)),
                             )
-                            .child(badge(det_label, det_bg, det_fg))
-                            .child(div().flex_1())
                             .child(row_actions),
                     )
                     .child(
                         div()
+                            .min_w(px(0.0))
+                            .overflow_x_hidden()
                             .text_xs()
                             .text_color(palette.text_muted)
                             .child(format!("Launch command: {preview_cmd}")),
@@ -2929,7 +3009,13 @@ impl RtermxApp {
                 proto_badges = proto_badges.child(badge(kind.short_label(), bg, fg));
             }
 
-            let mut actions = div().flex().flex_row().items_center().gap(px(6.0));
+            let mut actions = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0));
             let pid_install = rec.id.clone();
             let pid_toggle = rec.id.clone();
             let pid_remove = rec.id.clone();
@@ -3043,17 +3129,30 @@ impl RtermxApp {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(proto_badges)
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child(format!("{} v{}", rec.name, rec.version)),
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(proto_badges)
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(format!("{} v{}", rec.name, rec.version)),
+                                    )
+                                    .child(badge(
+                                        size_note,
+                                        palette.neutral_soft,
+                                        palette.text_muted,
+                                    ))
+                                    .child(badge(rec.status.label(), s_bg, s_fg)),
                             )
-                            .child(badge(size_note, palette.neutral_soft, palette.text_muted))
-                            .child(badge(rec.status.label(), s_bg, s_fg))
-                            .child(div().flex_1())
                             .child(actions),
                     )
                     .child(
@@ -3422,6 +3521,7 @@ impl RtermxApp {
                     .id("new-profile-modal-card")
                     .debug_selector(|| "new-profile-modal-card".to_string())
                     .w(px(540.0))
+                    .max_w_full()
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
@@ -3491,13 +3591,15 @@ impl RtermxApp {
                         palette,
                         cx,
                     ))
-                    .child(self.render_row_input_box(
-                        "modal-port",
-                        FocusedTarget::ProfilePort,
-                        &self.draft.port,
-                        "Port",
-                        palette,
-                        cx,
+                    .child(div().w(px(96.0)).flex_shrink_0().flex().flex_row().child(
+                        self.render_row_input_box(
+                            "modal-port",
+                            FocusedTarget::ProfilePort,
+                            &self.draft.port,
+                            "Port",
+                            palette,
+                            cx,
+                        ),
                     )),
             )
             .child(self.render_col_input_box(
@@ -3589,6 +3691,7 @@ impl RtermxApp {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(px(12.0))
             .px(px(12.0))
             .py(px(5.0))
             .bg(palette.bg_surface)
@@ -3596,13 +3699,26 @@ impl RtermxApp {
             .border_color(palette.border)
             .text_xs()
             .text_color(palette.text_muted)
-            .child(self.status_message.clone())
-            .child(format!(
-                "Profiles: {}  |  Tabs: {}  |  Active Plugins: {}",
-                self.store.len(),
-                self.tabs.len(),
-                ready_plugins
-            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_x_hidden()
+                    .whitespace_nowrap()
+                    .child(self.status_message.clone()),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "status-bar-summary".to_string())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(format!(
+                        "Profiles: {}  |  Tabs: {}  |  Active Plugins: {}",
+                        self.store.len(),
+                        self.tabs.len(),
+                        ready_plugins
+                    )),
+            )
             .into_any_element()
     }
 }
@@ -3687,6 +3803,8 @@ impl Render for RtermxApp {
 fn badge(label: impl Into<SharedString>, bg: gpui::Rgba, fg: gpui::Rgba) -> AnyElement {
     div()
         .flex_shrink_0()
+        .max_w_full()
+        .overflow_x_hidden()
         .whitespace_nowrap()
         .px(px(6.0))
         .py(px(2.0))
@@ -3697,6 +3815,135 @@ fn badge(label: impl Into<SharedString>, bg: gpui::Rgba, fg: gpui::Rgba) -> AnyE
         .text_color(fg)
         .child(label.into())
         .into_any_element()
+}
+
+const PREFERRED_MONOSPACE_FAMILIES: &[&str] = &[
+    "Menlo",
+    "SF Mono",
+    "JetBrains Mono",
+    "Fira Code",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Ubuntu Mono",
+    "Noto Sans Mono",
+    "Noto Mono",
+    "Consolas",
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Courier New",
+    "Courier",
+    "FreeMono",
+    "Cousine",
+    "Hack",
+    "Inconsolata",
+    "Source Code Pro",
+    "IBM Plex Mono",
+];
+
+/// Resolves a configured embedded terminal font family against the fonts reported by the active
+/// platform text system, falling back to an installed monospace family when a generic alias
+/// (such as `"monospace"`) or unavailable font name is configured.
+pub fn resolve_terminal_font_family(configured: &str, available_fonts: &[String]) -> String {
+    let trimmed = configured.trim();
+    if available_fonts.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let is_generic_alias = trimmed.eq_ignore_ascii_case("monospace")
+        || trimmed.eq_ignore_ascii_case("sans-serif")
+        || trimmed.eq_ignore_ascii_case("serif");
+
+    if !is_generic_alias {
+        if let Some(exact) = available_fonts.iter().find(|f| f.as_str() == trimmed) {
+            return exact.clone();
+        }
+        if let Some(ci) = available_fonts
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(trimmed))
+        {
+            return ci.clone();
+        }
+    }
+
+    for candidate in PREFERRED_MONOSPACE_FAMILIES {
+        if let Some(found) = available_fonts
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(candidate))
+        {
+            return found.clone();
+        }
+    }
+
+    if let Some(mono) = available_fonts.iter().find(|f| {
+        let lower = f.to_ascii_lowercase();
+        lower.contains("mono")
+            || lower.contains("courier")
+            || lower.contains("consolas")
+            || lower.contains("menlo")
+    }) {
+        return mono.clone();
+    }
+
+    trimmed.to_string()
+}
+
+/// Splits a terminal screen row at a 0-based VT100 display column (`cursor_col`) into
+/// `(before, cursor_cell, after)`, respecting Unicode character display widths (such as
+/// 2-column CJK ideographs and 0-width combining marks) and padding with spaces when
+/// `cursor_col` extends past the trimmed end of `line`.
+pub fn split_line_at_display_col(line: &str, cursor_col: usize) -> (String, String, String) {
+    let mut before = String::new();
+    let mut cursor = String::new();
+    let mut after = String::new();
+
+    enum Phase {
+        Before,
+        InCursor,
+        After,
+    }
+
+    let mut phase = Phase::Before;
+    let mut col = 0usize;
+
+    for ch in line.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        match phase {
+            Phase::Before => {
+                if w == 0 {
+                    before.push(ch);
+                } else if col + w <= cursor_col {
+                    before.push(ch);
+                    col += w;
+                } else {
+                    cursor.push(ch);
+                    col += w;
+                    phase = Phase::InCursor;
+                }
+            }
+            Phase::InCursor => {
+                if w == 0 {
+                    cursor.push(ch);
+                } else {
+                    after.push(ch);
+                    phase = Phase::After;
+                }
+            }
+            Phase::After => {
+                after.push(ch);
+            }
+        }
+    }
+
+    if cursor.is_empty() {
+        if cursor_col > col {
+            for _ in 0..(cursor_col - col) {
+                before.push(' ');
+            }
+        }
+        cursor.push(' ');
+    }
+
+    (before, cursor, after)
 }
 
 fn alert_box(message: impl Into<SharedString>, bg: gpui::Rgba, fg: gpui::Rgba) -> AnyElement {

@@ -7,10 +7,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{Focusable, Modifiers, TestAppContext, px, size};
-use rtermx_app::{FocusedTarget, ProtocolFilter, RtermxApp, TabKind, parent_path_for_protocol};
+use rtermx_app::{
+    FocusedTarget, ProtocolFilter, RtermxApp, TabKind, parent_path_for_protocol,
+    resolve_terminal_font_family, split_line_at_display_col,
+};
 use rtermx_core::{
     ConnectionConfig, ConnectionProfile, LaunchSpec, LocalTerminalConfig, ProfileStore,
-    ProtocolError, ProtocolKind, SettingsStore, ShellSession, SshConfig, TerminalTarget,
+    ProtocolError, ProtocolKind, S3Config, SettingsStore, ShellSession, SshConfig, TerminalTarget,
 };
 use rtermx_desktop::TerminalLauncher;
 use rtermx_plugins::{
@@ -754,4 +757,138 @@ done
     visual_cx.run_until_parked();
 
     let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn terminal_font_resolution_and_unicode_cursor_splitting() {
+    // 1. Generic "monospace" and missing fonts resolve to a concrete installed monospace font.
+    let linux_fonts = vec![
+        "Ubuntu".to_string(),
+        "DejaVu Sans".to_string(),
+        "Liberation Mono".to_string(),
+    ];
+    assert_eq!(
+        resolve_terminal_font_family("monospace", &linux_fonts),
+        "Liberation Mono"
+    );
+    assert_eq!(
+        resolve_terminal_font_family("MissingFont", &linux_fonts),
+        "Liberation Mono"
+    );
+    assert_eq!(
+        resolve_terminal_font_family("Liberation Mono", &linux_fonts),
+        "Liberation Mono"
+    );
+    // Empty font list (e.g. NoopTextSystem) preserves configured font name.
+    assert_eq!(resolve_terminal_font_family("Menlo", &[]), "Menlo");
+
+    // 2. Display-column cursor splitting handles CJK double-width glyphs, combining marks,
+    //    and cursor positions beyond the trimmed end of the line.
+    assert_eq!(
+        split_line_at_display_col("中文光标ABCD", 8),
+        ("中文光标".to_string(), "A".to_string(), "BCD".to_string())
+    );
+    assert_eq!(
+        split_line_at_display_col("中文光标ABCD", 3),
+        ("中".to_string(), "文".to_string(), "光标ABCD".to_string())
+    );
+    assert_eq!(
+        split_line_at_display_col("a\u{0301}b", 0),
+        (String::new(), "a\u{0301}".to_string(), "b".to_string())
+    );
+    assert_eq!(
+        split_line_at_display_col("a\u{0301}b", 1),
+        ("a\u{0301}".to_string(), "b".to_string(), String::new())
+    );
+    assert_eq!(
+        split_line_at_display_col("LEFT", 10),
+        ("LEFT      ".to_string(), " ".to_string(), String::new())
+    );
+    assert_eq!(
+        split_line_at_display_col("", 0),
+        (String::new(), " ".to_string(), String::new())
+    );
+}
+
+#[gpui::test]
+fn narrow_window_layout_keeps_actions_and_status_within_bounds(cx: &mut TestAppContext) {
+    let mut store = ProfileStore::with_starter_profiles();
+    store
+        .add(ConnectionProfile::new(
+            "local-narrow",
+            "Narrow Shell",
+            ConnectionConfig::LocalTerminal(LocalTerminalConfig {
+                shell: Some(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into()),
+                ..LocalTerminalConfig::default()
+            }),
+        ))
+        .unwrap();
+    store
+        .add(ConnectionProfile::new(
+            "s3-very-long",
+            "Archive Bucket S3 Very Long Production Profile Name Example",
+            ConnectionConfig::S3(S3Config {
+                endpoint: Some("https://minio.internal.example.com:9000".into()),
+                region: "us-east-1".into(),
+                bucket: "company-production-backups-2026".into(),
+                prefix: "logs/rtermx/".into(),
+                force_path_style: true,
+                ..S3Config::default()
+            }),
+        ))
+        .unwrap();
+
+    let (view, visual_cx) = cx.add_window_view(|_window, cx| RtermxApp::new(store, cx));
+    let win_w = 860.0f32;
+    visual_cx.simulate_resize(size(px(win_w), px(620.0)));
+    visual_cx.run_until_parked();
+
+    let assert_within_window = |visual_cx: &mut gpui::VisualTestContext, selector: &'static str| {
+        let bounds = visual_cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing bounds for selector '{selector}'"));
+        let right = f32::from(bounds.origin.x + bounds.size.width);
+        assert!(
+            right <= win_w + 1.0,
+            "selector '{selector}' overflowed window width ({right:.1}px > {win_w:.1}px)"
+        );
+    };
+
+    // 1. TerminalsManager preset action button stays inside 860px window.
+    view.update(visual_cx, |app, cx| {
+        app.open_terminals_manager_tab();
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+    assert_within_window(visual_cx, "term-set-default-embedded");
+    assert_within_window(visual_cx, "status-bar-summary");
+
+    // 2. PluginsManager install buttons stay inside 860px window.
+    view.update(visual_cx, |app, cx| {
+        app.open_plugins_manager_tab();
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+    assert_within_window(visual_cx, "plugin-install-rtermx-plugin-sftp");
+    assert_within_window(visual_cx, "plugin-install-rtermx-plugin-s3");
+
+    // 3. RemoteProfile header button & status bar summary stay inside 860px window even with long name/URI.
+    view.update(visual_cx, |app, cx| {
+        let p = app.store().get("s3-very-long").unwrap().clone();
+        app.open_profile(p);
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+    assert_within_window(visual_cx, "remote-probe");
+    assert_within_window(visual_cx, "status-bar-summary");
+
+    // 4. LocalTerminal header buttons (including rightmost Restart) stay inside 860px window.
+    view.update(visual_cx, |app, cx| {
+        let p = app.store().get("local-narrow").unwrap().clone();
+        app.open_profile(p);
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+    assert_within_window(visual_cx, "term-restart");
+    assert_within_window(visual_cx, "status-bar-summary");
 }

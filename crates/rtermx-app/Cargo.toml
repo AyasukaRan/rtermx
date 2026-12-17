@@ -11,6 +11,11 @@ authors.workspace = true
 name = "rtermx"
 path = "src/main.rs"
 
+[[test]]
+name = "text_rendering"
+path = "tests/text_rendering.rs"
+harness = false
+
 [dependencies]
 gpui.workspace = true
 gpui_platform.workspace = true
@@ -19,10 +24,11 @@ rtermx-desktop.workspace = true
 rtermx-plugins.workspace = true
 rtermx-protocols.workspace = true
 rtermx-terminal.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
-gpui = { version = "0.3.0", features = ["test-support"] }
-gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "test-support"] }
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

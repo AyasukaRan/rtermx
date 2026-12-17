@@ -253,7 +253,10 @@ fn default_font_family() -> String {
     } else if cfg!(target_os = "windows") {
         "Consolas".to_string()
     } else {
-        "monospace".to_string()
+        // Use a concrete monospace family rather than CSS generic "monospace" because GPUI's
+        // Linux CosmicTextSystem matches literal fontdb family names and otherwise falls back
+        // to proportional UI sans-serif fonts.
+        "DejaVu Sans Mono".to_string()
     }
 }
 

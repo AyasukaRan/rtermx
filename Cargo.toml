@@ -21,13 +21,16 @@ authors = ["AyasukaRan"]
 base64 = "0.22"
 directories = "6.0.0"
 gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+# `font-kit` (macOS CoreText) and `wayland`/`x11` (Linux CosmicTextSystem) are required so
+# `gpui_platform` does not fall back to `NoopTextSystem` (which renders no text glyphs).
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 portable-pty = "0.9.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
 toml = "1.2"
+unicode-width = "0.2"
 vt100 = "0.18.1"
 
 rtermx-core = { path = "crates/rtermx-core" }

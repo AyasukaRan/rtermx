@@ -2,7 +2,7 @@
 
 一个基于 **Rust + GPUI** 构建的高性能、轻量级跨平台桌面连接客户端：
 
-- **GPU 加速高刷桌面 UI**：基于 Zed 的 **GPUI (`gpui 0.3.0`)** 构建（启用 `runtime_shaders`，macOS 无需安装完整 Xcode Metal 编译器即可直接构建）。
+- **GPU 加速高刷桌面 UI**：基于 Zed 的 **GPUI (`gpui 0.3.0`)** 构建（在 `gpui_platform` 中启用 `font-kit`、`wayland`、`x11` 与 `runtime_shaders`，保证 macOS/Linux/Windows 均使用原生平台字体光栅化后端且 macOS 无需安装完整 Xcode Metal 编译器即可直接构建）。
 - **支持自定义终端（如 Ghostty 等）**：既支持内置 GPUI 嵌入式终端，也支持一键拉起或设为默认使用 **Ghostty、WezTerm、Alacritty、Kitty、iTerm2、macOS Terminal、Windows Terminal** 以及任意用户自定义的本地终端命令模板（同时支持 Local Terminal 与 SSH 会话交接）。
 - **轻量核心 + 按需加载插件架构（SFTP / SMB / S3）**：本体不编译任何重型协议 SDK；**SFTP / SMB / S3** 等存储协议以独立的、经过 **SHA-256 校验**的进程外 NDJSON JSON-RPC 插件按需下载、安装、启用与卸载，零 `unsafe`、无 Rust ABI 耦合且崩溃隔离。
 - **核心层与 UI / 桌面平台完全解耦**：初期聚焦桌面端（macOS / Linux / Windows），同时 `rtermx-core`、`rtermx-terminal`、`rtermx-plugins`、`rtermx-protocols` 保持零 UI / 零 `portable-pty` 依赖，方便未来平滑扩展移动端（iOS / Android）。
@@ -44,7 +44,7 @@ rtermx/
 
 - Rust 1.89+（Edition 2024）
 - macOS：仅需 Command Line Tools（得益于 `gpui_platform` 的 `runtime_shaders`，无需完整 Xcode）
-- Linux：需安装 GPUI 依赖（`libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan-dev pkg-config`）
+- Linux：需安装 GPUI 依赖（`fonts-dejavu-core libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan-dev pkg-config`）
 
 ### 运行桌面客户端
 

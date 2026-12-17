@@ -8,6 +8,12 @@ fn main() {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
+            if cx.text_system().all_font_names().is_empty() {
+                eprintln!(
+                    "warning: GPUI text system reported 0 fonts; text may not render \
+                     (ensure `gpui_platform` enables `font-kit` on macOS and `wayland`/`x11` on Linux)"
+                );
+            }
             let bounds = Bounds::centered(None, size(px(1260.0), px(780.0)), cx);
             cx.spawn(async move |cx| {
                 let options = WindowOptions {
