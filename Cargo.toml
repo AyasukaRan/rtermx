@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rtermx-core",
+    "crates/rtermx-terminal",
+    "crates/rtermx-protocols",
+    "crates/rtermx-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/AyasukaRan/rtermx"
+authors = ["AyasukaRan"]
+
+[workspace.dependencies]
+cpui = "0.3.0"
+cpui-test = "0.3.0"
+directories = "6.0.0"
+portable-pty = "0.9.0"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+toml = "1.2"
+vt100 = "0.18.1"
+
+rtermx-core = { path = "crates/rtermx-core" }
+rtermx-terminal = { path = "crates/rtermx-terminal" }
+rtermx-protocols = { path = "crates/rtermx-protocols" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

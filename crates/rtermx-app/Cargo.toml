@@ -1,0 +1,24 @@
+[package]
+name = "rtermx-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "rtermx"
+path = "src/main.rs"
+
+[dependencies]
+cpui.workspace = true
+rtermx-core.workspace = true
+rtermx-protocols.workspace = true
+rtermx-terminal.workspace = true
+
+[dev-dependencies]
+cpui-test.workspace = true
+
+[lints]
+workspace = true
