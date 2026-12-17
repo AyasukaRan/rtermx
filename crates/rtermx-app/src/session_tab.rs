@@ -4,12 +4,13 @@ use rtermx_core::{
     ConnectionProfile, FileEntry, LocalTerminalConfig, ProtocolKind, RemoteFs, ShellSession,
     TerminalSize,
 };
+use rtermx_desktop::LocalPtySession;
 use rtermx_protocols::{LocalFs, ProbeReport, probe_connection};
-use rtermx_terminal::{LocalPtySession, WakeCallback};
+use rtermx_terminal::WakeCallback;
 
 const MAX_PREVIEW_BYTES: usize = 8 * 1024;
 
-/// Active workspace session tab.
+/// Active workspace session tab in the GPUI client.
 pub struct WorkspaceTab {
     pub id: u64,
     pub title: String,
@@ -20,8 +21,9 @@ impl WorkspaceTab {
     pub fn protocol(&self) -> ProtocolKind {
         match &self.kind {
             TabKind::LocalTerminal { .. } => ProtocolKind::LocalTerminal,
-            TabKind::LocalFiles { .. } => ProtocolKind::LocalTerminal,
+            TabKind::FileBrowser { fs, .. } => fs.protocol(),
             TabKind::RemoteProfile { profile, .. } => profile.kind(),
+            TabKind::TerminalsManager | TabKind::PluginsManager => ProtocolKind::LocalTerminal,
         }
     }
 }
@@ -33,8 +35,11 @@ pub enum TabKind {
         session: LocalPtySession,
         command_input: String,
     },
-    LocalFiles {
-        fs: LocalFs,
+    /// Unified file browser tab for both built-in `LocalFs` and dynamically loaded
+    /// SFTP / SMB / S3 plugin `RemoteFs` sessions.
+    FileBrowser {
+        badge_label: String,
+        fs: Box<dyn RemoteFs>,
         current_path: String,
         entries: Vec<FileEntry>,
         selected_preview: Option<FilePreview>,
@@ -43,11 +48,14 @@ pub enum TabKind {
     RemoteProfile {
         profile: ConnectionProfile,
         probe_report: Option<ProbeReport>,
+        plugin_required_id: Option<String>,
         last_error: Option<String>,
     },
+    TerminalsManager,
+    PluginsManager,
 }
 
-/// Read-only preview of a selected file in the local filesystem browser.
+/// Read-only preview of a selected file in a file browser tab.
 #[derive(Debug, Clone)]
 pub struct FilePreview {
     pub path: String,
@@ -76,6 +84,20 @@ impl WorkspaceTab {
     }
 
     pub fn open_local_files(id: u64, fs: LocalFs) -> Self {
+        Self::open_file_browser(
+            id,
+            "Local Files".to_string(),
+            "LOCAL FS".to_string(),
+            Box::new(fs),
+        )
+    }
+
+    pub fn open_file_browser(
+        id: u64,
+        title: String,
+        badge_label: String,
+        fs: Box<dyn RemoteFs>,
+    ) -> Self {
         let current_path = fs.root_path();
         let (entries, last_error) = match fs.list_dir(&current_path) {
             Ok(list) => (list, None),
@@ -83,8 +105,9 @@ impl WorkspaceTab {
         };
         Self {
             id,
-            title: "Local Files".to_string(),
-            kind: TabKind::LocalFiles {
+            title,
+            kind: TabKind::FileBrowser {
+                badge_label,
                 fs,
                 current_path,
                 entries,
@@ -94,7 +117,11 @@ impl WorkspaceTab {
         }
     }
 
-    pub fn open_remote_profile(id: u64, profile: ConnectionProfile) -> Self {
+    pub fn open_remote_profile(
+        id: u64,
+        profile: ConnectionProfile,
+        plugin_required_id: Option<String>,
+    ) -> Self {
         let title = profile.name.clone();
         Self {
             id,
@@ -102,8 +129,25 @@ impl WorkspaceTab {
             kind: TabKind::RemoteProfile {
                 profile,
                 probe_report: None,
+                plugin_required_id,
                 last_error: None,
             },
+        }
+    }
+
+    pub fn open_terminals_manager(id: u64) -> Self {
+        Self {
+            id,
+            title: "Terminals".to_string(),
+            kind: TabKind::TerminalsManager,
+        }
+    }
+
+    pub fn open_plugins_manager(id: u64) -> Self {
+        Self {
+            id,
+            title: "Plugins".to_string(),
+            kind: TabKind::PluginsManager,
         }
     }
 
@@ -123,12 +167,24 @@ impl WorkspaceTab {
         }
     }
 
-    /// Sends Ctrl+C (`0x03`) to a local terminal session.
-    pub fn send_interrupt(&self) -> Result<(), String> {
+    /// Writes raw bytes directly to a live embedded terminal session (for direct keyboard typing).
+    pub fn write_terminal_bytes(&self, bytes: &[u8]) -> Result<(), String> {
         if let TabKind::LocalTerminal { session, .. } = &self.kind {
-            session.write_bytes(&[0x03]).map_err(|err| err.to_string())
+            session.write_bytes(bytes).map_err(|err| err.to_string())
         } else {
             Ok(())
+        }
+    }
+
+    /// Sends Ctrl+C (`0x03`) to a local terminal session.
+    pub fn send_interrupt(&self) -> Result<(), String> {
+        self.write_terminal_bytes(&[0x03])
+    }
+
+    /// Clears the screen of a local terminal session.
+    pub fn clear_terminal(&self) {
+        if let TabKind::LocalTerminal { session, .. } = &self.kind {
+            session.clear_screen();
         }
     }
 
@@ -145,14 +201,15 @@ impl WorkspaceTab {
         Ok(())
     }
 
-    /// Navigates a local file browser tab to a directory path.
-    pub fn navigate_local_dir(&mut self, next_path: String) {
-        if let TabKind::LocalFiles {
+    /// Navigates a file browser tab (local or plugin-backed) to a directory path.
+    pub fn navigate_dir(&mut self, next_path: String) {
+        if let TabKind::FileBrowser {
             fs,
             current_path,
             entries,
             selected_preview,
             last_error,
+            ..
         } = &mut self.kind
         {
             match fs.list_dir(&next_path) {
@@ -169,9 +226,9 @@ impl WorkspaceTab {
         }
     }
 
-    /// Previews a file in a local file browser tab.
-    pub fn preview_local_file(&mut self, entry: &FileEntry) {
-        if let TabKind::LocalFiles {
+    /// Previews a file in a file browser tab (local or plugin-backed).
+    pub fn preview_file(&mut self, entry: &FileEntry) {
+        if let TabKind::FileBrowser {
             fs,
             selected_preview,
             last_error,
@@ -217,6 +274,7 @@ impl WorkspaceTab {
             profile,
             probe_report,
             last_error,
+            ..
         } = &mut self.kind
         {
             match probe_connection(profile, Duration::from_secs(2)) {

@@ -3,7 +3,9 @@ resolver = "2"
 members = [
     "crates/rtermx-core",
     "crates/rtermx-terminal",
+    "crates/rtermx-plugins",
     "crates/rtermx-protocols",
+    "crates/rtermx-desktop",
     "crates/rtermx-app",
 ]
 
@@ -16,18 +18,23 @@ repository = "https://github.com/AyasukaRan/rtermx"
 authors = ["AyasukaRan"]
 
 [workspace.dependencies]
-cpui = "0.3.0"
-cpui-test = "0.3.0"
+base64 = "0.22"
 directories = "6.0.0"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
 portable-pty = "0.9.0"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
 thiserror = "2.0"
 toml = "1.2"
 vt100 = "0.18.1"
 
 rtermx-core = { path = "crates/rtermx-core" }
 rtermx-terminal = { path = "crates/rtermx-terminal" }
+rtermx-plugins = { path = "crates/rtermx-plugins" }
 rtermx-protocols = { path = "crates/rtermx-protocols" }
+rtermx-desktop = { path = "crates/rtermx-desktop" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

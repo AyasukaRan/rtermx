@@ -4,7 +4,8 @@ use thiserror::Error;
 
 use crate::ProtocolKind;
 
-/// Domain errors for profile management, validation, URI parsing, and persistence.
+/// Domain errors for profile management, custom terminal configuration, validation, URI parsing,
+/// and persistence.
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("validation error: {0}")]
@@ -15,6 +16,9 @@ pub enum CoreError {
 
     #[error("connection profile not found: {0}")]
     ProfileNotFound(String),
+
+    #[error("terminal configuration not found: {0}")]
+    TerminalNotFound(String),
 
     #[error("invalid connection URI: {0}")]
     InvalidUri(String),
@@ -33,11 +37,24 @@ pub enum CoreError {
     TomlSerialize(#[from] toml::ser::Error),
 }
 
-/// Errors produced by terminal sessions, filesystem backends, and protocol connectors.
+/// Errors produced by terminal sessions, filesystem backends, protocol connectors, and plugins.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
     #[error("invalid protocol configuration: {0}")]
     InvalidConfig(String),
+
+    #[error(
+        "{protocol} requires plugin '{plugin_id}' to connect to '{endpoint}' ({summary}); install it on demand in Plugin Manager"
+    )]
+    PluginRequired {
+        protocol: ProtocolKind,
+        plugin_id: String,
+        endpoint: String,
+        summary: String,
+    },
+
+    #[error("plugin '{plugin_id}' error: {message}")]
+    PluginError { plugin_id: String, message: String },
 
     #[error(
         "{protocol} transport for '{endpoint}' is not implemented yet (planned backend: {planned_backend})"

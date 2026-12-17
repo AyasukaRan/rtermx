@@ -26,11 +26,36 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install GPUI Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxkbcommon-x11-dev \
+            libvulkan1 \
+            libvulkan-dev
+
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Verify platform-agnostic core has no UI or desktop PTY deps
+        run: |
+          for crate in rtermx-core rtermx-terminal rtermx-plugins rtermx-protocols; do
+            tree="$(cargo tree -p "$crate")"
+            if echo "$tree" | grep -E '\b(gpui|portable-pty)\b'; then
+              echo "ERROR: $crate must not depend on gpui or portable-pty"
+              exit 1
+            fi
+          done
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

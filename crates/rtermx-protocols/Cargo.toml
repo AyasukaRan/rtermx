@@ -9,7 +9,7 @@ authors.workspace = true
 
 [dependencies]
 rtermx-core.workspace = true
-rtermx-terminal.workspace = true
+rtermx-plugins.workspace = true
 thiserror.workspace = true
 
 [lints]

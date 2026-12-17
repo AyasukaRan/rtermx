@@ -1,7 +1,10 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{ProtocolError, ProtocolKind};
 
 /// File or object entry type for remote/local filesystem browsing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileKind {
     File,
     Directory,
@@ -26,19 +29,21 @@ impl FileKind {
     }
 }
 
-/// Unified metadata entry returned by local, SFTP, SMB, and S3 filesystem backends.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Unified metadata entry returned by local, SFTP, SMB, and S3 filesystem backends (built-in or plugin).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub name: String,
     pub path: String,
     pub kind: FileKind,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified_epoch_secs: Option<u64>,
+    #[serde(default)]
     pub readonly: bool,
 }
 
-/// Unified filesystem interface implemented by local and remote storage backends
-/// (Local, SFTP, SMB, S3).
+/// Unified filesystem interface implemented by built-in `LocalFs` and on-demand storage plugins
+/// (SFTP, SMB, S3).
 pub trait RemoteFs: Send + Sync {
     fn protocol(&self) -> ProtocolKind;
     fn root_path(&self) -> String;
@@ -52,7 +57,7 @@ pub trait RemoteFs: Send + Sync {
 }
 
 /// Terminal viewport size in character cells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSize {
     pub cols: u16,
     pub rows: u16,
@@ -79,7 +84,7 @@ impl Default for TerminalSize {
 }
 
 /// Immutable snapshot of a terminal emulator screen buffer for UI rendering.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSnapshot {
     pub cols: u16,
     pub rows: u16,
@@ -90,7 +95,7 @@ pub struct TerminalSnapshot {
     pub exit_status: Option<String>,
 }
 
-/// Unified interactive shell interface for Local PTY and SSH shell backends.
+/// Unified interactive shell interface for embedded Local PTY and SSH shell backends.
 pub trait ShellSession: Send + Sync {
     fn write_bytes(&self, data: &[u8]) -> Result<(), ProtocolError>;
     fn resize(&self, size: TerminalSize) -> Result<(), ProtocolError>;

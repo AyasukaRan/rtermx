@@ -1,28 +1,24 @@
 # rtermx
 
-一个基于 **Rust + CPUI** 构建的轻量级、跨平台多协议桌面连接客户端，目标统一支持 **本地 Terminal、SSH、SFTP、SMB、S3** 连接与文件管理。
+一个基于 **Rust + GPUI** 构建的高性能、轻量级跨平台桌面连接客户端：
 
-## 为什么首发选择 CPUI（而非 GPUI）
+- **GPU 加速高刷桌面 UI**：基于 Zed 的 **GPUI (`gpui 0.3.0`)** 构建（启用 `runtime_shaders`，macOS 无需安装完整 Xcode Metal 编译器即可直接构建）。
+- **支持自定义终端（如 Ghostty 等）**：既支持内置 GPUI 嵌入式终端，也支持一键拉起或设为默认使用 **Ghostty、WezTerm、Alacritty、Kitty、iTerm2、macOS Terminal、Windows Terminal** 以及任意用户自定义的本地终端命令模板（同时支持 Local Terminal 与 SSH 会话交接）。
+- **轻量核心 + 按需加载插件架构（SFTP / SMB / S3）**：本体不编译任何重型协议 SDK；**SFTP / SMB / S3** 等存储协议以独立的、经过 **SHA-256 校验**的进程外 NDJSON JSON-RPC 插件按需下载、安装、启用与卸载，零 `unsafe`、无 Rust ABI 耦合且崩溃隔离。
+- **核心层与 UI / 桌面平台完全解耦**：初期聚焦桌面端（macOS / Linux / Windows），同时 `rtermx-core`、`rtermx-terminal`、`rtermx-plugins`、`rtermx-protocols` 保持零 UI / 零 `portable-pty` 依赖，方便未来平滑扩展移动端（iOS / Android）。
 
-用户需求为 `rust + gpui/cpui`，本项目在 v0.1 阶段选择了 **`cpui` 0.3.0** 作为 UI 渲染层，原因如下：
+## 功能与架构状态
 
-1. **零 GPU / 零 Xcode Metal 编译器依赖**：`gpui` 在 macOS 上依赖完整 Xcode 与 Metal Toolchain 编译 shader，而 `cpui` 纯 CPU 软件渲染，只需 Rust 工具链即可在 macOS / Linux / Windows 上直接编译运行。
-2. **极低资源占用与内置桌面组件**：空闲窗口约 27–28 MB 内存，原生内置 `Resizable`、`Dialog`、`Segmented`、`Scroll`、`TextInput`、`Badge`、`Alert` 及 CJK 文本排版。
-3. **无头 UI 自动化测试**：配套 `cpui-test` 可在无窗口环境下直接驱动点击、输入和端到端交互测试，天然适配 CI。
-4. **核心与 UI 解耦**：连接模型、协议抽象、PTY 终端与文件系统均位于独立 crate 中；未来若需要新增 `gpui` 前端，可直接复用全部核心 crate。
-
-## 功能与进度
-
-| 协议 / 模块 | 当前状态 | 说明 |
-| --- | --- | --- |
-| **Local Terminal** | ✅ 已可用 | 基于 `portable-pty` + `vt100` 的真实本地 PTY 会话，支持命令执行、Ctrl+C、清屏、重启、尺寸调整与异步输出唤醒 |
-| **Local Files** | ✅ 已可用 | 基于 `RemoteFs` 统一抽象的本地文件浏览器，支持目录导航与 UTF-8 文本预览（后续复用为双栏传输本地侧） |
-| **Connection Manager & Quick URI** | ✅ 已可用 | 支持 5 种协议的配置建模、严格校验、TOML 原子持久化（Unix 权限 `0600`）、侧边栏过滤/搜索，以及 `local://` `ssh://` `sftp://` `smb://` `s3://` 快捷连接解析 |
-| **Endpoint Probe** | ✅ 已可用 | 支持对 SSH / SFTP / SMB / S3 目标执行真实 TCP 连通性与延迟探测 |
-| **SSH** | 🚧 规划中 | 已完成配置模型、URI 解析与 TCP 探测；下一步接入 `russh` 实现 SSH2 终端、Agent/私钥认证与跳板机 |
-| **SFTP** | 🚧 规划中 | 已完成配置模型、URI 解析与 TCP 探测；下一步接入 `russh-sftp` 实现 `RemoteFs` 与双栏传输 |
-| **SMB** | 🚧 规划中 | 已完成配置模型、URI 解析与 TCP 探测；下一步接入纯 Rust `smb` 实现 SMB2/SMB3 共享浏览 |
-| **S3** | 🚧 规划中 | 已完成配置模型（支持 AWS S3 及 MinIO / R2 / OSS 自定义 Endpoint）、URI 解析与 TCP 探测；下一步接入 `opendal` (`services-s3`) |
+| 模块 / 协议 | 交付模式 | 当前状态 | 说明 |
+| --- | --- | --- | --- |
+| **GPUI 桌面工作台** | 核心内置 | ✅ 已可用 | 深浅主题切换、侧边栏过滤与搜索、多标签页工作区、Quick URI、新建连接弹窗与无头 `#[gpui::test]` 自动化测试 |
+| **Local Terminal（内置）** | 核心内置 | ✅ 已可用 | `portable-pty` + 纯 Rust `vt100` 引擎（通过 `TerminalEmulator` trait 预留 `libghostty-vt` 接入点），支持终端视口直接键盘输入、命令条、Ctrl+C、清屏与重启 |
+| **自定义终端（Ghostty 等）** | 核心内置 | ✅ 已可用 | 内置跨平台预设（Ghostty / WezTerm / Alacritty / Kitty / iTerm2 / macOS Terminal / Windows Terminal / Foot / Konsole / GNOME Terminal）、本地自动探测、全局默认与单配置覆盖、自定义终端配置持久化（`settings.toml`） |
+| **Local Files** | 核心内置 | ✅ 已可用 | 基于统一 `RemoteFs` trait 的本地文件浏览器，支持目录导航与 UTF-8 预览 |
+| **SSH** | 核心协议 | ✅ 外部终端已可用 / 🚧 内置规划中 | 已支持配置校验、Quick URI（支持 `?terminal=ghostty`）、TCP 探测与一键交接至 Ghostty/自定义终端；内置 `russh` 会话下一步接入 |
+| **SFTP (`rtermx-plugin-sftp`)** | 按需插件 | ✅ 插件框架已就绪 | 通过 `PluginManager` + `ProcessRemoteFs` 按需下载、校验 SHA-256 并动态加载，加载后直接复用统一文件浏览器 |
+| **SMB (`rtermx-plugin-smb`)** | 按需插件 | ✅ 插件框架已就绪 | 通过统一插件协议按需安装与加载，本体保持轻量 |
+| **S3 (`rtermx-plugin-s3`)** | 按需插件 | ✅ 插件框架已就绪 | 支持 AWS S3 / MinIO / R2 / OSS 配置模型与按需插件加载（含真实独立插件二进制端到端集成测试） |
 
 ## Workspace 架构
 
@@ -30,10 +26,15 @@
 rtermx/
 ├── Cargo.toml
 ├── crates/
-│   ├── rtermx-core/        # 协议类型、连接配置与校验、URI 解析、RemoteFs/ShellSession trait、TOML 持久化
-│   ├── rtermx-terminal/    # 本地 PTY 终端实现（portable-pty + vt100）
-│   ├── rtermx-protocols/   # LocalFs 实现、TCP 探测、5 协议状态描述与连接分发
-│   └── rtermx-app/         # CPUI 桌面客户端（二进制 `rtermx`）+ cpui-test 无头 UI 集成测试
+│   ├── rtermx-core/        # 纯领域层（零 UI / 零 PTY）：连接模型、URI 解析、RemoteFs/ShellSession trait、
+│   │                       #   自定义终端预设与 LaunchSpec 生成器、ProfileStore & SettingsStore
+│   ├── rtermx-terminal/    # 平台无关终端模拟层（零 portable-pty）：TerminalEmulator trait + Vt100Emulator
+│   ├── rtermx-plugins/     # 插件 SDK 与管理器：plugin.toml 清单校验、路径穿越防护、SHA-256 校验、
+│   │                       #   官方插件目录（SFTP/SMB/S3）、NDJSON JSON-RPC 协议与 serve_remote_fs_loop
+│   ├── rtermx-protocols/   # 协议编排层（零 portable-pty）：LocalFs、TCP 探测、动态 ProtocolRegistry
+│   ├── rtermx-desktop/     # 桌面端运行时（macOS/Linux/Windows）：LocalPtySession、外部终端自动探测与拉起、
+│   │                       #   ProcessRemoteFs 进程外插件宿主、轻量下载器与示例插件 `rtermx-plugin-sample`
+│   └── rtermx-app/         # GPUI 桌面客户端（二进制 `rtermx`）+ `#[gpui::test]` 集成测试
 └── .github/workflows/ci.yml
 ```
 
@@ -42,25 +43,38 @@ rtermx/
 ### 环境要求
 
 - Rust 1.89+（Edition 2024）
+- macOS：仅需 Command Line Tools（得益于 `gpui_platform` 的 `runtime_shaders`，无需完整 Xcode）
+- Linux：需安装 GPUI 依赖（`libfontconfig-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan-dev pkg-config`）
 
-### 运行客户端
+### 运行桌面客户端
 
 ```bash
 cargo run --bin rtermx
 ```
 
+### Quick URI 示例
+
+```text
+local:///Users/dev/project
+local:///Users/dev/project?terminal=ghostty
+ssh://ops@10.0.1.10:2222?terminal=ghostty
+sftp://deploy@files.internal/var/www
+smb://nas.local/shared
+s3://backups/2026?region=ap-east-1&endpoint=https://minio.local:9000&path_style=true
+```
+
 ### 运行测试与检查
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 ## 安全设计原则
 
-- 连接配置文件（`connections.toml`）**不存储明文密码或私钥口令**，SSH/SFTP 认证仅保存 `Agent`、私钥路径或 keyring 账户引用。
-- 配置文件写入采用临时文件原子替换，并在 Unix 平台上设置 `0600` 权限。
+- 配置文件（`connections.toml`、`settings.toml`、`plugins.toml`）**不存储明文密码或私钥口令**，写入采用临时文件原子替换，Unix 权限强制设为 `0600`。
+- 插件加载强制校验：`plugin.toml` ID/相对路径防穿越、规范化路径防软链接逃逸、API 版本匹配、安装前与启动前双重 **SHA-256 摘要校验**，且仅允许 `https://` 或本地 `file://` 来源。
 - 全 workspace 启用 `unsafe_code = "forbid"`。
 
 ## License

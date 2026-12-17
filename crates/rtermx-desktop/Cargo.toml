@@ -1,0 +1,24 @@
+[package]
+name = "rtermx-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "rtermx-plugin-sample"
+path = "src/bin/rtermx-plugin-sample.rs"
+
+[dependencies]
+portable-pty.workspace = true
+rtermx-core.workspace = true
+rtermx-plugins.workspace = true
+rtermx-protocols.workspace = true
+rtermx-terminal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

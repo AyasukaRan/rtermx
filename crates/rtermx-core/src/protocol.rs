@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::CoreError;
+use crate::{CoreError, TerminalTarget};
 
 /// Supported connection protocols in `rtermx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -74,6 +74,22 @@ impl ProtocolKind {
         matches!(self, Self::Sftp | Self::Smb | Self::S3)
     }
 
+    /// Returns true if this protocol is delivered as an on-demand plugin rather than compiled
+    /// into the lightweight core binary.
+    pub const fn is_plugin_protocol(self) -> bool {
+        matches!(self, Self::Sftp | Self::Smb | Self::S3)
+    }
+
+    /// Returns the official plugin package identifier for plugin-managed protocols.
+    pub const fn official_plugin_id(self) -> Option<&'static str> {
+        match self {
+            Self::Sftp => Some("rtermx-plugin-sftp"),
+            Self::Smb => Some("rtermx-plugin-smb"),
+            Self::S3 => Some("rtermx-plugin-s3"),
+            Self::LocalTerminal | Self::Ssh => None,
+        }
+    }
+
     pub fn from_scheme(scheme: &str) -> Option<Self> {
         match scheme.trim().to_ascii_lowercase().as_str() {
             "local" | "local_terminal" | "term" => Some(Self::LocalTerminal),
@@ -107,6 +123,9 @@ pub struct LocalTerminalConfig {
     /// Extra environment variables injected into the PTY child process.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Optional per-profile terminal target override (Embedded GPUI tab vs external terminal like Ghostty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_target: Option<TerminalTarget>,
 }
 
 /// Authentication strategy for SSH and SFTP sessions.
@@ -141,6 +160,9 @@ pub struct SshConfig {
     pub jump_host: Option<String>,
     #[serde(default = "default_keepalive")]
     pub keepalive_secs: u16,
+    /// Optional per-profile terminal target override (Embedded vs external terminal like Ghostty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_target: Option<TerminalTarget>,
 }
 
 impl Default for SshConfig {
@@ -152,6 +174,7 @@ impl Default for SshConfig {
             auth: SshAuth::Agent,
             jump_host: None,
             keepalive_secs: default_keepalive(),
+            terminal_target: None,
         }
     }
 }
@@ -276,6 +299,9 @@ impl ConnectionConfig {
                         "local terminal shell override cannot be blank".into(),
                     ));
                 }
+                if let Some(target) = &cfg.terminal_target {
+                    target.validate()?;
+                }
                 Ok(())
             }
             Self::Ssh(cfg) => {
@@ -289,6 +315,9 @@ impl ConnectionConfig {
                     return Err(CoreError::Validation(
                         "SSH jump host cannot be blank when specified".into(),
                     ));
+                }
+                if let Some(target) = &cfg.terminal_target {
+                    target.validate()?;
                 }
                 Ok(())
             }
@@ -461,6 +490,15 @@ impl ConnectionProfile {
         self.config.endpoint_summary()
     }
 
+    /// Returns this profile's explicit terminal target override, if any.
+    pub fn terminal_target(&self) -> Option<&TerminalTarget> {
+        match &self.config {
+            ConnectionConfig::LocalTerminal(cfg) => cfg.terminal_target.as_ref(),
+            ConnectionConfig::Ssh(cfg) => cfg.terminal_target.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_non_empty(&self.id, "profile id")?;
         validate_non_empty(&self.name, "profile name")?;
@@ -489,11 +527,13 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
 
     let (config, name) = match kind {
         ProtocolKind::LocalTerminal => {
-            let working_dir = if rest.is_empty() {
+            let (path_part, query_part) = split_query(rest);
+            let working_dir = if path_part.is_empty() {
                 None
             } else {
-                Some(PathBuf::from(rest))
+                Some(PathBuf::from(path_part))
             };
+            let terminal_target = parse_terminal_query(query_part);
             let name = match &working_dir {
                 Some(dir) => format!("Local ({})", dir.display()),
                 None => "Local Terminal".to_string(),
@@ -501,13 +541,15 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
             (
                 ConnectionConfig::LocalTerminal(LocalTerminalConfig {
                     working_dir,
+                    terminal_target,
                     ..LocalTerminalConfig::default()
                 }),
                 name,
             )
         }
         ProtocolKind::Ssh => {
-            let (authority, path) = split_authority_and_path(rest);
+            let (base_part, query_part) = split_query(rest);
+            let (authority, path) = split_authority_and_path(base_part);
             if !path.is_empty() && path != "/" {
                 return Err(CoreError::InvalidUri(
                     "SSH URI must not include a file path; use sftp:// for remote paths".into(),
@@ -515,12 +557,14 @@ pub fn parse_quick_uri(raw: &str) -> Result<ConnectionProfile, CoreError> {
             }
             let (user, host, port) = parse_authority(authority, 22)?;
             let username = user.unwrap_or_else(default_username);
+            let terminal_target = parse_terminal_query(query_part);
             let name = format!("SSH {username}@{host}");
             (
                 ConnectionConfig::Ssh(SshConfig {
                     host,
                     port,
                     username,
+                    terminal_target,
                     ..SshConfig::default()
                 }),
                 name,
@@ -676,6 +720,30 @@ fn validate_ssh_auth(auth: &SshAuth) -> Result<(), CoreError> {
             validate_non_empty(keyring_account, "keyring account")
         }
     }
+}
+
+fn split_query(rest: &str) -> (&str, Option<&str>) {
+    match rest.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (rest, None),
+    }
+}
+
+fn parse_terminal_query(query: Option<&str>) -> Option<TerminalTarget> {
+    let query = query?;
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "terminal"
+            && !v.trim().is_empty()
+        {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("embedded") {
+                return Some(TerminalTarget::Embedded);
+            }
+            return Some(TerminalTarget::external(trimmed));
+        }
+    }
+    None
 }
 
 fn split_authority_and_path(rest: &str) -> (&str, &str) {
@@ -932,5 +1000,44 @@ mod tests {
             remote_path: "/".into(),
         });
         assert!(bad_key.validate().is_err());
+    }
+
+    #[test]
+    fn quick_uri_supports_terminal_query_and_plugin_protocol_metadata() {
+        let local_ghostty = parse_quick_uri("local:///tmp?terminal=ghostty").unwrap();
+        assert_eq!(
+            local_ghostty.terminal_target(),
+            Some(&TerminalTarget::external("ghostty"))
+        );
+
+        let ssh_ghostty = parse_quick_uri("ssh://ops@10.0.0.2:2222?terminal=ghostty").unwrap();
+        assert_eq!(
+            ssh_ghostty.terminal_target(),
+            Some(&TerminalTarget::external("ghostty"))
+        );
+
+        let ssh_embedded = parse_quick_uri("ssh://ops@10.0.0.2?terminal=embedded").unwrap();
+        assert_eq!(
+            ssh_embedded.terminal_target(),
+            Some(&TerminalTarget::Embedded)
+        );
+
+        assert!(!ProtocolKind::LocalTerminal.is_plugin_protocol());
+        assert!(!ProtocolKind::Ssh.is_plugin_protocol());
+        assert!(ProtocolKind::Sftp.is_plugin_protocol());
+        assert!(ProtocolKind::Smb.is_plugin_protocol());
+        assert!(ProtocolKind::S3.is_plugin_protocol());
+        assert_eq!(
+            ProtocolKind::Sftp.official_plugin_id(),
+            Some("rtermx-plugin-sftp")
+        );
+        assert_eq!(
+            ProtocolKind::Smb.official_plugin_id(),
+            Some("rtermx-plugin-smb")
+        );
+        assert_eq!(
+            ProtocolKind::S3.official_plugin_id(),
+            Some("rtermx-plugin-s3")
+        );
     }
 }

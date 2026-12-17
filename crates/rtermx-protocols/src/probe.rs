@@ -1,8 +1,7 @@
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use rtermx_core::{ConnectionConfig, ConnectionProfile, ProtocolError};
-use rtermx_terminal::resolve_shell;
+use rtermx_core::{ConnectionConfig, ConnectionProfile, ProtocolError, resolve_default_shell};
 
 /// Result of validating and probing a [`ConnectionProfile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,12 +34,12 @@ pub fn probe_connection(
                     detail: format!("Working directory not found: {}", dir.display()),
                 });
             }
-            let shell = resolve_shell(cfg);
+            let shell = resolve_default_shell(cfg);
             Ok(ProbeReport {
                 reachable: true,
                 endpoint,
                 latency_ms: Some(0),
-                detail: format!("Local PTY ready (shell: {shell})"),
+                detail: format!("Local terminal ready (shell: {shell})"),
             })
         }
         _ => {

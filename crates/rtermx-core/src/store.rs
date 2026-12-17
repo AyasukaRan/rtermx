@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-use crate::{ConnectionConfig, ConnectionProfile, CoreError, LocalTerminalConfig, ProtocolKind};
+use crate::{
+    ConnectionConfig, ConnectionProfile, CoreError, ExternalTerminalProfile, LocalTerminalConfig,
+    ProtocolKind, TerminalBackendKind, TerminalTarget, builtin_terminal_presets,
+};
 
 const CONFIG_SCHEMA_VERSION: u32 = 1;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -207,51 +210,268 @@ impl ProfileStore {
 
     /// Atomically writes the store as TOML to `path`.
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|source| CoreError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-
         let persisted = PersistedConfig {
             version: CONFIG_SCHEMA_VERSION,
             profiles: self.profiles.clone(),
         };
-        let encoded = toml::to_string_pretty(&persisted)?;
+        write_toml_atomic(path.as_ref(), &persisted, "connections.toml")
+    }
+}
 
-        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tmp-{}-{seq}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("connections.toml"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, encoded).map_err(|source| CoreError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
+/// Application-wide user settings persisted alongside connection profiles (`settings.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    /// Global default terminal target (`Embedded` or an external/custom terminal such as `ghostty`).
+    #[serde(default)]
+    pub default_terminal: TerminalTarget,
+    /// Preferred embedded terminal emulator engine.
+    #[serde(default)]
+    pub embedded_backend: TerminalBackendKind,
+    /// Dark theme preference.
+    #[serde(default = "default_dark_mode")]
+    pub dark_mode: bool,
+    /// Embedded terminal font family.
+    #[serde(default = "default_font_family")]
+    pub embedded_font_family: String,
+    /// Embedded terminal font size in logical pixels.
+    #[serde(default = "default_font_size")]
+    pub embedded_font_size: f32,
+    /// User-defined custom terminals or customized overrides of built-in terminal presets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_terminals: Vec<ExternalTerminalProfile>,
+}
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+const fn default_dark_mode() -> bool {
+    true
+}
+
+fn default_font_family() -> String {
+    "Menlo".to_string()
+}
+
+const fn default_font_size() -> f32 {
+    13.0
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_SCHEMA_VERSION,
+            default_terminal: TerminalTarget::Embedded,
+            embedded_backend: TerminalBackendKind::Vt100,
+            dark_mode: true,
+            embedded_font_family: default_font_family(),
+            embedded_font_size: default_font_size(),
+            custom_terminals: Vec::new(),
         }
+    }
+}
 
-        fs::rename(&tmp_path, path).map_err(|source| {
-            let _ = fs::remove_file(&tmp_path);
-            CoreError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
+impl AppSettings {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        self.default_terminal.validate()?;
+        if !(8.0..=36.0).contains(&self.embedded_font_size) {
+            return Err(CoreError::Validation(
+                "embedded font size must be between 8 and 36".into(),
+            ));
+        }
+        for terminal in &self.custom_terminals {
+            terminal.validate()?;
+        }
         Ok(())
     }
+
+    /// Returns all available external terminals: built-in OS presets merged with user custom
+    /// terminals (user definitions with a matching ID override the built-in preset).
+    pub fn all_terminals(&self) -> Vec<ExternalTerminalProfile> {
+        let mut merged = builtin_terminal_presets();
+        for custom in &self.custom_terminals {
+            if let Some(slot) = merged.iter_mut().find(|t| t.id == custom.id) {
+                *slot = custom.clone();
+            } else {
+                merged.push(custom.clone());
+            }
+        }
+        merged
+    }
+
+    /// Finds an external terminal profile by ID across custom definitions and built-in presets.
+    pub fn find_terminal(&self, id: &str) -> Option<ExternalTerminalProfile> {
+        if let Some(custom) = self.custom_terminals.iter().find(|t| t.id == id) {
+            return Some(custom.clone());
+        }
+        builtin_terminal_presets().into_iter().find(|t| t.id == id)
+    }
+
+    /// Resolves the effective terminal target given an optional per-profile override.
+    pub fn resolve_effective_terminal(
+        &self,
+        override_target: Option<&TerminalTarget>,
+    ) -> TerminalTarget {
+        override_target
+            .cloned()
+            .unwrap_or_else(|| self.default_terminal.clone())
+    }
+}
+
+/// Manages [`AppSettings`] with optional atomic TOML disk persistence.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsStore {
+    settings: AppSettings,
+    path: Option<PathBuf>,
+}
+
+impl SettingsStore {
+    pub fn new_in_memory() -> Self {
+        Self {
+            settings: AppSettings::default(),
+            path: None,
+        }
+    }
+
+    /// Resolves the platform-standard `settings.toml` path for `rtermx`.
+    pub fn default_settings_path() -> Option<PathBuf> {
+        ProjectDirs::from("io", "AyasukaRan", "rtermx")
+            .map(|dirs| dirs.config_dir().join("settings.toml"))
+    }
+
+    /// Loads settings from `path` if it exists; otherwise returns defaults bound to `path`.
+    pub fn load_or_default(path: impl Into<PathBuf>) -> Result<Self, CoreError> {
+        let path = path.into();
+        if path.exists() {
+            Self::load_from_path(path)
+        } else {
+            Ok(Self {
+                settings: AppSettings::default(),
+                path: Some(path),
+            })
+        }
+    }
+
+    pub fn load_from_path(path: impl Into<PathBuf>) -> Result<Self, CoreError> {
+        let path = path.into();
+        let raw = fs::read_to_string(&path).map_err(|source| CoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let settings: AppSettings = toml::from_str(&raw)?;
+        settings.validate()?;
+        Ok(Self {
+            settings,
+            path: Some(path),
+        })
+    }
+
+    pub fn settings(&self) -> &AppSettings {
+        &self.settings
+    }
+
+    pub fn settings_mut(&mut self) -> &mut AppSettings {
+        &mut self.settings
+    }
+
+    pub fn set_default_terminal(&mut self, target: TerminalTarget) -> Result<(), CoreError> {
+        target.validate()?;
+        self.settings.default_terminal = target;
+        Ok(())
+    }
+
+    pub fn upsert_custom_terminal(
+        &mut self,
+        mut terminal: ExternalTerminalProfile,
+    ) -> Result<(), CoreError> {
+        terminal.builtin = false;
+        terminal.validate()?;
+        if let Some(existing) = self
+            .settings
+            .custom_terminals
+            .iter_mut()
+            .find(|t| t.id == terminal.id)
+        {
+            *existing = terminal;
+        } else {
+            self.settings.custom_terminals.push(terminal);
+        }
+        Ok(())
+    }
+
+    pub fn remove_custom_terminal(
+        &mut self,
+        id: &str,
+    ) -> Result<ExternalTerminalProfile, CoreError> {
+        let idx = self
+            .settings
+            .custom_terminals
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| CoreError::TerminalNotFound(id.to_string()))?;
+        let removed = self.settings.custom_terminals.remove(idx);
+        if self.settings.default_terminal.external_id() == Some(id)
+            && self.settings.find_terminal(id).is_none()
+        {
+            self.settings.default_terminal = TerminalTarget::Embedded;
+        }
+        Ok(removed)
+    }
+
+    pub fn save(&self) -> Result<(), CoreError> {
+        if let Some(path) = &self.path {
+            self.save_to_path(path)?;
+        }
+        Ok(())
+    }
+
+    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        self.settings.validate()?;
+        write_toml_atomic(path.as_ref(), &self.settings, "settings.toml")
+    }
+}
+
+fn write_toml_atomic<T: Serialize>(
+    path: &Path,
+    value: &T,
+    fallback_name: &str,
+) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| CoreError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    let encoded = toml::to_string_pretty(value)?;
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp-{}-{seq}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(fallback_name),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, encoded).map_err(|source| CoreError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+
+    fs::rename(&tmp_path, path).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -413,5 +633,54 @@ protocol = "local_terminal"
             Err(CoreError::DuplicateId(_))
         ));
         let _ = fs::remove_file(&dup_path);
+    }
+
+    #[test]
+    fn settings_store_roundtrip_and_custom_terminal_override() {
+        let path = unique_temp_file("settings");
+        let mut store = SettingsStore::new_in_memory();
+        assert_eq!(store.settings().default_terminal, TerminalTarget::Embedded);
+
+        let mut custom_term = ExternalTerminalProfile::custom(
+            "my-ghostty",
+            "My Custom Ghostty",
+            "/opt/ghostty/bin/ghostty",
+        );
+        custom_term.working_dir_args = vec!["--working-directory={cwd}".into()];
+        custom_term.exec_args = vec!["-e".into()];
+
+        store.upsert_custom_terminal(custom_term.clone()).unwrap();
+        store
+            .set_default_terminal(TerminalTarget::external("my-ghostty"))
+            .unwrap();
+        store.save_to_path(&path).unwrap();
+
+        let mut reloaded = SettingsStore::load_from_path(&path).unwrap();
+        assert_eq!(
+            reloaded.settings().default_terminal,
+            TerminalTarget::external("my-ghostty")
+        );
+        assert_eq!(
+            reloaded.settings().find_terminal("my-ghostty"),
+            Some(custom_term)
+        );
+        assert_eq!(
+            reloaded.settings().resolve_effective_terminal(None),
+            TerminalTarget::external("my-ghostty")
+        );
+        assert_eq!(
+            reloaded
+                .settings()
+                .resolve_effective_terminal(Some(&TerminalTarget::Embedded)),
+            TerminalTarget::Embedded
+        );
+
+        // Removing the custom terminal resets default back to Embedded if no preset shares that ID.
+        reloaded.remove_custom_terminal("my-ghostty").unwrap();
+        assert_eq!(
+            reloaded.settings().default_terminal,
+            TerminalTarget::Embedded
+        );
+        let _ = fs::remove_file(&path);
     }
 }

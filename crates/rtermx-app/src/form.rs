@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use rtermx_core::{
-    ConnectionConfig, ConnectionProfile, CoreError, LocalTerminalConfig, ProfileStore,
-    ProtocolKind, S3Config, SftpConfig, SmbConfig, SshAuth, SshConfig,
+    ConnectionConfig, ConnectionProfile, CoreError, ExternalTerminalProfile, LocalTerminalConfig,
+    ProfileStore, ProtocolKind, S3Config, SftpConfig, SmbConfig, SshAuth, SshConfig,
+    TerminalPreset, TerminalTarget,
 };
 
 /// Editable form state for creating a new connection profile across all 5 protocols.
@@ -25,6 +26,8 @@ pub struct ConnectionDraft {
     pub s3_path_style: bool,
     pub local_shell: String,
     pub local_working_dir: String,
+    /// Optional per-profile terminal override (`None` = use global default terminal).
+    pub terminal_target: Option<TerminalTarget>,
     pub notes: String,
     pub error: Option<String>,
 }
@@ -62,6 +65,7 @@ impl ConnectionDraft {
             s3_path_style: false,
             local_shell: String::new(),
             local_working_dir: String::new(),
+            terminal_target: None,
             notes: String::new(),
             error: None,
         }
@@ -92,6 +96,7 @@ impl ConnectionDraft {
                 args: Vec::new(),
                 working_dir: non_empty(&self.local_working_dir).map(PathBuf::from),
                 env: Default::default(),
+                terminal_target: self.terminal_target.clone(),
             }),
             ProtocolKind::Ssh => {
                 let port = parse_port_field(&self.port, 22)?;
@@ -102,6 +107,7 @@ impl ConnectionDraft {
                     auth: build_ssh_auth(&self.key_path),
                     jump_host: None,
                     keepalive_secs: 30,
+                    terminal_target: self.terminal_target.clone(),
                 })
             }
             ProtocolKind::Sftp => {
@@ -162,6 +168,80 @@ impl ConnectionDraft {
         profile.validate()?;
         Ok(profile)
     }
+}
+
+/// Editable form state for defining a custom external terminal emulator (e.g. custom Ghostty binary
+/// or wrapper flags).
+#[derive(Debug, Clone, Default)]
+pub struct CustomTerminalDraft {
+    pub id: String,
+    pub name: String,
+    pub program: String,
+    pub base_args: String,
+    pub working_dir_args: String,
+    pub exec_args: String,
+    pub error: Option<String>,
+}
+
+impl CustomTerminalDraft {
+    pub fn ghostty_example() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            program: String::new(),
+            base_args: String::new(),
+            working_dir_args: "--working-directory={cwd}".to_string(),
+            exec_args: "-e".to_string(),
+            error: None,
+        }
+    }
+
+    /// Builds a validated [`ExternalTerminalProfile`] from the form fields.
+    pub fn build_terminal(&self) -> Result<ExternalTerminalProfile, CoreError> {
+        let name = self.name.trim().to_string();
+        let program = self.program.trim().to_string();
+        let id = non_empty(&self.id).unwrap_or_else(|| slugify_terminal_id(&name));
+
+        let profile = ExternalTerminalProfile {
+            id,
+            name,
+            preset: TerminalPreset::Custom,
+            program,
+            base_args: split_whitespace_args(&self.base_args),
+            working_dir_args: split_whitespace_args(&self.working_dir_args),
+            title_args: Vec::new(),
+            exec_args: split_whitespace_args(&self.exec_args),
+            app_bundle: None,
+            env: Default::default(),
+            builtin: false,
+        };
+        profile.validate()?;
+        Ok(profile)
+    }
+}
+
+fn slugify_terminal_id(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "custom-terminal".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn split_whitespace_args(raw: &str) -> Vec<String> {
+    raw.split_whitespace().map(ToString::to_string).collect()
 }
 
 fn non_empty(value: &str) -> Option<String> {

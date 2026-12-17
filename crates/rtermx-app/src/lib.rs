@@ -1,9 +1,11 @@
-//! Desktop UI crate for `rtermx`, built on `cpui`.
+//! GPU-accelerated desktop UI crate for `rtermx`, built on **GPUI**.
 
 mod app;
 mod form;
 mod session_tab;
+mod theme;
 
-pub use app::{ProtocolFilter, RtermxApp, window_options};
-pub use form::ConnectionDraft;
+pub use app::{FocusedTarget, ProtocolFilter, RtermxApp};
+pub use form::{ConnectionDraft, CustomTerminalDraft};
 pub use session_tab::{FilePreview, TabKind, WorkspaceTab, format_bytes};
+pub use theme::ThemePalette;

@@ -1,0 +1,479 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gpui::{Focusable, TestAppContext};
+use rtermx_app::{FocusedTarget, ProtocolFilter, RtermxApp, TabKind};
+use rtermx_core::{
+    ConnectionConfig, ConnectionProfile, LaunchSpec, LocalTerminalConfig, ProfileStore,
+    ProtocolError, ProtocolKind, SettingsStore, ShellSession, SshConfig, TerminalTarget,
+};
+use rtermx_desktop::TerminalLauncher;
+use rtermx_plugins::{
+    PluginArtifact, PluginDownloader, PluginError, PluginInstallStatus, PluginManager,
+    compute_sha256_hex, current_target_triple,
+};
+use rtermx_protocols::LocalFs;
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rtermx-gpui-test-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[derive(Default)]
+struct RecordingLauncher {
+    launched: Mutex<Vec<LaunchSpec>>,
+}
+
+impl RecordingLauncher {
+    fn specs(&self) -> Vec<LaunchSpec> {
+        self.launched.lock().unwrap().clone()
+    }
+}
+
+impl TerminalLauncher for RecordingLauncher {
+    fn launch(&self, spec: &LaunchSpec) -> Result<(), ProtocolError> {
+        self.launched.lock().unwrap().push(spec.clone());
+        Ok(())
+    }
+}
+
+struct MockDownloader {
+    files: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl MockDownloader {
+    fn new(entries: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
+        Self {
+            files: Mutex::new(entries.into_iter().collect()),
+        }
+    }
+}
+
+impl PluginDownloader for MockDownloader {
+    fn download(&self, url: &str) -> Result<Vec<u8>, PluginError> {
+        self.files
+            .lock()
+            .unwrap()
+            .get(url)
+            .cloned()
+            .ok_or_else(|| PluginError::DownloadFailed {
+                url: url.to_string(),
+                detail: "not found in mock downloader".to_string(),
+            })
+    }
+}
+
+#[gpui::test]
+fn gpui_window_renders_theme_filters_and_profile_crud(cx: &mut TestAppContext) {
+    let mut store = ProfileStore::with_starter_profiles();
+    store
+        .add(ConnectionProfile::new(
+            "ssh-bastion",
+            "Prod Bastion",
+            ConnectionConfig::Ssh(SshConfig {
+                host: "10.0.0.10".into(),
+                port: 22,
+                username: "ops".into(),
+                ..SshConfig::default()
+            }),
+        ))
+        .unwrap();
+
+    let (view, visual_cx) = cx.add_window_view(|_window, cx| RtermxApp::new(store, cx));
+    visual_cx.run_until_parked();
+
+    view.update(visual_cx, |app, cx| {
+        assert!(app.is_dark_mode());
+        app.toggle_theme();
+        assert!(!app.is_dark_mode());
+        app.toggle_theme();
+        assert!(app.is_dark_mode());
+
+        app.set_filter(ProtocolFilter::Only(ProtocolKind::Ssh));
+        assert_eq!(app.filter(), ProtocolFilter::Only(ProtocolKind::Ssh));
+
+        // Open modal, reject empty host, then save valid SSH profile.
+        app.open_new_profile_modal(Some(ProtocolKind::Ssh));
+        assert!(app.is_new_profile_modal_open());
+        assert!(!app.save_new_profile());
+        assert_eq!(app.store().len(), 2);
+
+        app.draft_mut().name = "Staging API".into();
+        app.draft_mut().host = "192.168.10.25".into();
+        assert!(app.save_new_profile());
+        assert!(!app.is_new_profile_modal_open());
+        assert_eq!(app.store().len(), 3);
+
+        app.delete_profile("ssh-bastion");
+        assert_eq!(app.store().len(), 2);
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+}
+
+#[gpui::test]
+fn custom_terminal_ghostty_default_and_ssh_uri_handoff(cx: &mut TestAppContext) {
+    let temp = unique_temp_dir("terminals");
+    let launcher = Arc::new(RecordingLauncher::default());
+    let launcher_trait: Arc<dyn TerminalLauncher> = launcher.clone();
+    let plugin_manager = Arc::new(Mutex::new(PluginManager::new(
+        temp.join("plugins"),
+        temp.join("plugins.toml"),
+    )));
+    let downloader: Arc<dyn PluginDownloader> = Arc::new(MockDownloader::new([]));
+
+    let (view, visual_cx) = cx.add_window_view(|_window, cx| {
+        RtermxApp::with_dependencies(
+            ProfileStore::with_starter_profiles(),
+            SettingsStore::new_in_memory(),
+            plugin_manager,
+            launcher_trait,
+            downloader,
+            cx,
+        )
+    });
+    visual_cx.run_until_parked();
+
+    view.update(visual_cx, |app, cx| {
+        app.open_terminals_manager_tab();
+        assert!(matches!(
+            app.active_tab().map(|t| &t.kind),
+            Some(TabKind::TerminalsManager)
+        ));
+
+        // Create a custom Ghostty terminal definition and set it as default.
+        app.custom_term_draft_mut().id = "ghostty-custom".into();
+        app.custom_term_draft_mut().name = "Ghostty Custom".into();
+        app.custom_term_draft_mut().program =
+            "/Applications/Ghostty.app/Contents/MacOS/ghostty".into();
+        app.custom_term_draft_mut().working_dir_args = "--working-directory={cwd}".into();
+        app.custom_term_draft_mut().exec_args = "-e".into();
+        assert!(app.save_custom_terminal_draft());
+
+        app.set_default_terminal(TerminalTarget::external("ghostty-custom"));
+
+        // Opening a local profile now launches in our custom Ghostty instead of opening an embedded tab.
+        let local = ConnectionProfile::new(
+            "local-work",
+            "Work",
+            ConnectionConfig::LocalTerminal(LocalTerminalConfig {
+                working_dir: Some(PathBuf::from("/tmp")),
+                ..LocalTerminalConfig::default()
+            }),
+        );
+        app.open_profile(local);
+
+        // Quick URI with `?terminal=ghostty-custom` hands off SSH directly to Ghostty!
+        app.set_quick_uri("ssh://ops@10.0.1.9:2222?terminal=ghostty-custom");
+        app.open_quick_uri();
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+
+    let specs = launcher.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(
+        specs[0].program,
+        "/Applications/Ghostty.app/Contents/MacOS/ghostty"
+    );
+    assert!(
+        specs[0]
+            .args
+            .contains(&"--working-directory=/tmp".to_string())
+    );
+    assert_eq!(
+        specs[1].program,
+        "/Applications/Ghostty.app/Contents/MacOS/ghostty"
+    );
+    assert!(specs[1].args.contains(&"ssh".to_string()));
+    assert!(specs[1].args.contains(&"ops@10.0.1.9".to_string()));
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[gpui::test]
+fn gpui_plugin_manager_handles_on_demand_s3_plugin_lifecycle(cx: &mut TestAppContext) {
+    let temp = unique_temp_dir("plugins");
+    let payload = b"#!/bin/sh\necho mock-s3-plugin\n".to_vec();
+    let sha = compute_sha256_hex(&payload);
+    let url = "https://example.invalid/rtermx-plugin-s3".to_string();
+    let target = current_target_triple();
+
+    let mut mgr = PluginManager::new(temp.join("plugins"), temp.join("plugins.toml"));
+    let entry = mgr
+        .catalog_mut()
+        .plugins
+        .iter_mut()
+        .find(|p| p.id == "rtermx-plugin-s3")
+        .unwrap();
+    entry.artifacts.insert(
+        target,
+        PluginArtifact {
+            url: url.clone(),
+            sha256: sha,
+            entrypoint: "rtermx-plugin-s3".into(),
+            size_kb: 1,
+        },
+    );
+
+    let plugin_manager = Arc::new(Mutex::new(mgr));
+    let launcher: Arc<dyn TerminalLauncher> = Arc::new(RecordingLauncher::default());
+    let downloader: Arc<dyn PluginDownloader> = Arc::new(MockDownloader::new([(url, payload)]));
+
+    let (view, visual_cx) = cx.add_window_view(|_window, cx| {
+        RtermxApp::with_dependencies(
+            ProfileStore::with_starter_profiles(),
+            SettingsStore::new_in_memory(),
+            plugin_manager,
+            launcher,
+            downloader,
+            cx,
+        )
+    });
+    visual_cx.run_until_parked();
+
+    view.update(visual_cx, |app, cx| {
+        // Opening S3 before installing plugin shows PluginRequired guidance.
+        app.set_quick_uri("s3://rtermx-backups/daily?region=ap-east-1");
+        app.open_quick_uri();
+        assert_eq!(app.tabs().len(), 1);
+        match &app.active_tab().unwrap().kind {
+            TabKind::RemoteProfile {
+                plugin_required_id, ..
+            } => {
+                assert_eq!(plugin_required_id.as_deref(), Some("rtermx-plugin-s3"));
+            }
+            _ => panic!("expected RemoteProfile tab prompting for S3 plugin"),
+        }
+
+        // Open Plugin Manager and install S3 plugin on demand.
+        app.open_plugins_manager_tab();
+        app.install_catalog_plugin("rtermx-plugin-s3");
+        assert!(app.status_message().contains("SHA-256 verified"));
+
+        {
+            let guard = app.plugin_manager().lock().unwrap();
+            assert_eq!(
+                guard.get_installed("rtermx-plugin-s3").unwrap().status,
+                PluginInstallStatus::InstalledEnabled
+            );
+        }
+
+        app.set_plugin_enabled("rtermx-plugin-s3", false);
+        {
+            let guard = app.plugin_manager().lock().unwrap();
+            assert_eq!(
+                guard.get_installed("rtermx-plugin-s3").unwrap().status,
+                PluginInstallStatus::InstalledDisabled
+            );
+        }
+
+        app.uninstall_plugin("rtermx-plugin-s3");
+        {
+            let guard = app.plugin_manager().lock().unwrap();
+            assert!(guard.get_installed("rtermx-plugin-s3").is_none());
+        }
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[gpui::test]
+fn embedded_terminal_local_files_and_tcp_probe_work_end_to_end(cx: &mut TestAppContext) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let root = unique_temp_dir("files");
+    let subdir = root.join("configs");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::write(subdir.join("hello.txt"), "rtermx gpui preview body").unwrap();
+
+    let mut store = ProfileStore::new_in_memory();
+    store
+        .add(ConnectionProfile::new(
+            "local-sh",
+            "Test Shell",
+            ConnectionConfig::LocalTerminal(LocalTerminalConfig {
+                shell: Some(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into()),
+                ..LocalTerminalConfig::default()
+            }),
+        ))
+        .unwrap();
+    store
+        .add(ConnectionProfile::new(
+            "ssh-probe",
+            "Probe Target",
+            ConnectionConfig::Ssh(SshConfig {
+                host: "127.0.0.1".into(),
+                port,
+                username: "tester".into(),
+                ..SshConfig::default()
+            }),
+        ))
+        .unwrap();
+
+    let (view, visual_cx) = cx.add_window_view(|_window, cx| RtermxApp::new(store, cx));
+    visual_cx.run_until_parked();
+
+    // 1. Embedded Local Terminal executes a real command via PTY.
+    view.update(visual_cx, |app, cx| {
+        let local = app.store().get("local-sh").unwrap().clone();
+        app.open_profile(local);
+        app.send_active_terminal_command(Some("echo RTERMX_GPUI_E2E_PASS".into()));
+        cx.notify();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found = false;
+    while Instant::now() < deadline {
+        found = view.read_with(visual_cx, |app, _| {
+            if let Some(tab) = app.active_tab()
+                && let TabKind::LocalTerminal { session, .. } = &tab.kind
+            {
+                return session
+                    .snapshot()
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("RTERMX_GPUI_E2E_PASS"));
+            }
+            false
+        });
+        if found {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(found, "expected PTY output in GPUI LocalTerminal tab");
+
+    // 2. Local File Browser navigates directory & previews file.
+    view.update(visual_cx, |app, cx| {
+        app.open_local_files_tab(LocalFs::new(&root));
+        let tab = app.active_tab_mut().unwrap();
+        tab.navigate_dir(subdir.display().to_string());
+        let file_entry = match &tab.kind {
+            TabKind::FileBrowser { entries, .. } => entries
+                .iter()
+                .find(|e| e.name == "hello.txt")
+                .cloned()
+                .expect("hello.txt should be listed"),
+            _ => panic!("expected FileBrowser tab"),
+        };
+        tab.preview_file(&file_entry);
+        match &tab.kind {
+            TabKind::FileBrowser {
+                selected_preview: Some(preview),
+                ..
+            } => assert_eq!(preview.body, "rtermx gpui preview body"),
+            _ => panic!("expected file preview"),
+        }
+
+        // 3. Remote TCP probe detects local listener.
+        let ssh = app.store().get("ssh-probe").unwrap().clone();
+        app.open_profile(ssh);
+        app.run_active_probe();
+        assert!(
+            app.status_message().contains("TCP reachable"),
+            "unexpected status: {}",
+            app.status_message()
+        );
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+
+    drop(listener);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn gpui_keystrokes_drive_inputs_modal_escape_and_direct_pty_typing(cx: &mut TestAppContext) {
+    let mut store = ProfileStore::new_in_memory();
+    store
+        .add(ConnectionProfile::new(
+            "local-keys",
+            "Key Shell",
+            ConnectionConfig::LocalTerminal(LocalTerminalConfig {
+                shell: Some(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into()),
+                ..LocalTerminalConfig::default()
+            }),
+        ))
+        .unwrap();
+
+    let (view, visual_cx) = cx.add_window_view(|_window, cx| RtermxApp::new(store, cx));
+    visual_cx.run_until_parked();
+
+    // 1. Focus root, open New Profile modal, press Escape -> closes modal.
+    visual_cx.update(|window, cx| {
+        let handle = view.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        view.update(cx, |app, cx| {
+            app.open_new_profile_modal(Some(ProtocolKind::Ssh));
+            cx.notify();
+        });
+    });
+    visual_cx.run_until_parked();
+    assert!(view.read_with(visual_cx, |app, _| app.is_new_profile_modal_open()));
+
+    visual_cx.simulate_keystrokes("escape");
+    visual_cx.run_until_parked();
+    assert!(!view.read_with(visual_cx, |app, _| app.is_new_profile_modal_open()));
+
+    // 2. Focus QuickUri and type invalid URI via real GPUI keystrokes + Enter.
+    view.update(visual_cx, |app, cx| {
+        app.set_focused_target(FocusedTarget::QuickUri);
+        cx.notify();
+    });
+    visual_cx.simulate_keystrokes("b a d enter");
+    visual_cx.run_until_parked();
+    assert!(view.read_with(visual_cx, |app, _| {
+        app.status_message().contains("expected '<scheme>://...'")
+    }));
+
+    // 3. Open live embedded terminal and type a command directly via GPUI keystrokes into PTY!
+    view.update(visual_cx, |app, cx| {
+        let profile = app.store().get("local-keys").unwrap().clone();
+        app.open_profile(profile);
+        assert_eq!(app.focused_target(), FocusedTarget::TerminalViewport);
+        cx.notify();
+    });
+    visual_cx.run_until_parked();
+
+    visual_cx.simulate_keystrokes("e c h o space K E Y _ O K enter");
+    visual_cx.run_until_parked();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found = false;
+    while Instant::now() < deadline {
+        found = view.read_with(visual_cx, |app, _| {
+            if let Some(tab) = app.active_tab()
+                && let TabKind::LocalTerminal { session, .. } = &tab.kind
+            {
+                return session
+                    .snapshot()
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("KEY_OK"));
+            }
+            false
+        });
+        if found {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(found, "expected direct GPUI keystrokes to execute in PTY");
+}

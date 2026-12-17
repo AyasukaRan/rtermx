@@ -12,13 +12,17 @@ name = "rtermx"
 path = "src/main.rs"
 
 [dependencies]
-cpui.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
 rtermx-core.workspace = true
+rtermx-desktop.workspace = true
+rtermx-plugins.workspace = true
 rtermx-protocols.workspace = true
 rtermx-terminal.workspace = true
 
 [dev-dependencies]
-cpui-test.workspace = true
+gpui = { version = "0.3.0", features = ["test-support"] }
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "test-support"] }
 
 [lints]
 workspace = true
